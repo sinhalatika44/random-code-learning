@@ -1,0 +1,148 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Daily Habits</title>
+  <link id="favicon" rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='9' fill='%2316a34a'/%3E%3Cpath d='M9.5 16.5l4.2 4.2L22.5 11.8' fill='none' stroke='%23ffffff' stroke-width='3.2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <main class="stage">
+    <section class="habit-card" aria-label="Daily habit tracker">
+      <!-- Card Header: Date, Progress Bar, Evening Countdown & 7-Day Strip -->
+      <header class="card-header">
+        <div class="header-top">
+          <div class="date-block">
+            <p class="eyebrow" id="greeting-text">Today's Habits</p>
+            <h1 class="today-date" id="today-date">Loading date…</h1>
+          </div>
+          <div class="progress-badge" id="progress-badge" aria-live="polite">
+            <span class="progress-count" id="progress-count">0 / 0</span>
+            <span class="progress-pct" id="progress-pct">0%</span>
+          </div>
+        </div>
+
+        <!-- Evening Accountability Countdown Banner (shown after 8 PM when habits are pending) -->
+        <div class="evening-banner" id="evening-banner" role="status" aria-live="polite" hidden>
+          <span class="evening-pulse" aria-hidden="true"></span>
+          <span class="evening-text" id="evening-text"></span>
+          <span class="evening-timer" id="evening-timer"></span>
+        </div>
+
+        <div class="progress-section">
+          <div
+            class="progress-track"
+            role="progressbar"
+            aria-label="Daily habit score"
+            aria-valuemin="0"
+            aria-valuemax="100"
+            aria-valuenow="0"
+            id="progress-track"
+          >
+            <div class="progress-fill-full" id="progress-fill-full"></div>
+            <div class="progress-fill-mini" id="progress-fill-mini"></div>
+          </div>
+          <p class="progress-caption" id="progress-caption">
+            Tap a habit to check it off for today.
+          </p>
+        </div>
+
+        <!-- 7-Day History Dots -->
+        <div class="history-strip" aria-label="Last 7 days summary">
+          <span class="history-label">Last 7 days</span>
+          <div class="history-dots" id="history-dots"></div>
+        </div>
+      </header>
+
+      <!-- Quick Input Bar (Habit + Optional Specific Mini Fallback) -->
+      <form class="add-form" id="add-form" autocomplete="off">
+        <div class="add-main-row">
+          <label class="sr-only" for="habit-input">Add a new daily habit</label>
+          <input
+            id="habit-input"
+            class="habit-input"
+            type="text"
+            maxlength="80"
+            placeholder="Add a habit (e.g., Read 10 pages)…"
+          />
+          <button class="add-btn" type="submit" aria-label="Add habit">
+            <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M8 3.25v9.5M3.25 8h9.5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+            </svg>
+            <span>Add</span>
+          </button>
+        </div>
+        <div class="add-fallback-row">
+          <svg class="bolt-icon" width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <path d="M9.1 1.7 3.7 9h4l-.8 5.3L12.3 7h-4l.8-5.3Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/>
+          </svg>
+          <label class="sr-only" for="fallback-input">Easier Mini fallback for this habit (optional)</label>
+          <input
+            id="fallback-input"
+            class="fallback-input"
+            type="text"
+            maxlength="60"
+            placeholder="Easier Mini fallback (optional, e.g., Read 2 pages)"
+          />
+        </div>
+      </form>
+
+      <!-- Subtle Ideas Trigger & Collapsible Drawer -->
+      <div class="ideas-bar">
+        <button
+          type="button"
+          class="ideas-toggle"
+          id="ideas-toggle"
+          aria-expanded="false"
+          aria-controls="ideas-drawer"
+        >
+          <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <path d="M8 2a4.25 4.25 0 0 0-2.5 7.68c.42.31.7.79.75 1.32h3.5c.05-.53.33-1.01.75-1.32A4.25 4.25 0 0 0 8 2Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/>
+            <path d="M6.5 13h3M7 14.5h2" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
+          </svg>
+          <span>Habit ideas</span>
+          <svg class="chevron" width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+            <path d="M3 4.5 6 7.5l3-3" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </button>
+        <span class="save-indicator" id="save-indicator" aria-live="polite">Saved automatically</span>
+      </div>
+
+      <div class="ideas-drawer" id="ideas-drawer" hidden>
+        <div class="ideas-groups" id="ideas-groups"></div>
+      </div>
+
+      <!-- Habit Checklist -->
+      <div class="checklist-wrap">
+        <ul class="habit-list" id="habit-list" aria-label="Today's habits"></ul>
+
+        <div class="empty-state" id="empty-state" hidden>
+          <div class="empty-icon" aria-hidden="true">
+            <svg width="26" height="26" viewBox="0 0 24 24" fill="none">
+              <circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="1.75" stroke-dasharray="3 3"/>
+              <path d="M8.5 12.25 10.9 14.6l4.6-4.9" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </div>
+          <p class="empty-title">No habits yet</p>
+          <p class="empty-sub">Start with 3 to 5 small daily habits—add one above with an easier Mini fallback.</p>
+        </div>
+      </div>
+
+      <!-- Compact Footer -->
+      <footer class="card-footer">
+        <span class="footer-note" id="reset-note">Mini = 50% credit · max 2 in a row</span>
+        <span class="footer-best" id="best-streak" hidden></span>
+      </footer>
+    </section>
+
+    <!-- Undo / Info Toast -->
+    <div class="toast" id="toast" role="status" aria-live="polite" hidden>
+      <span class="toast-text" id="toast-text"></span>
+      <button type="button" class="toast-action" id="toast-undo">Undo</button>
+    </div>
+  </main>
+
+  <script src="app.js"></script>
+</body>
+</html>

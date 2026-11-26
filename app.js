@@ -1,0 +1,1073 @@
+(() => {
+  const STORAGE_KEY = "daily-habits-v1";
+  const MAX_CONSECUTIVE_MINIS = 2;
+  const EVENING_START_HOUR = 20; // 8:00 PM local time
+
+  const DEFAULT_HABITS = [
+    { name: "Drink 8 glasses of water", fallback: "Drink 4 glasses" },
+    { name: "Take a 15-minute walk", fallback: "5-minute walk" },
+    { name: "Read 10 pages", fallback: "Read 2 pages" },
+    { name: "10-minute evening tidy", fallback: "2-minute tidy" },
+  ];
+
+  const HABIT_IDEAS = [
+    {
+      category: "Health & wellness",
+      items: [
+        { name: "Drink 8 glasses of water", fallback: "Drink 4 glasses" },
+        { name: "Take a 15-minute walk", fallback: "5-minute walk" },
+        { name: "Stretch before bed", fallback: "2-minute stretch" },
+        { name: "Take daily vitamins", fallback: "Set out tomorrow's" },
+      ],
+    },
+    {
+      category: "Learning & focus",
+      items: [
+        { name: "Read 10 pages", fallback: "Read 2 pages" },
+        { name: "Practice coding or a language for 20 min", fallback: "5-minute practice" },
+        { name: "Write in a journal", fallback: "Write 2 sentences" },
+      ],
+    },
+    {
+      category: "Home & personal admin",
+      items: [
+        { name: "Make the bed", fallback: "Straighten pillows" },
+        { name: "10-minute evening tidy", fallback: "2-minute tidy" },
+        { name: "Review tomorrow's to-do list", fallback: "Pick top 1 priority" },
+      ],
+    },
+    {
+      category: "Digital wellness",
+      items: [
+        { name: "No phone for first 30 min after waking", fallback: "No phone for 10 min" },
+        { name: "Screen-off by 10:00 pm", fallback: "Screen-off by 10:30 pm" },
+      ],
+    },
+  ];
+
+  const KNOWN_FALLBACKS = new Map();
+  HABIT_IDEAS.forEach((group) => {
+    group.items.forEach((item) => {
+      KNOWN_FALLBACKS.set(item.name.toLowerCase(), item.fallback);
+    });
+  });
+
+  // --- Timezone-safe Local Date Helpers ---
+
+  function getLocalDateKey(date = new Date()) {
+    const year = date.getFullYear();
+    const month = String(date.getMonth() + 1).padStart(2, "0");
+    const day = String(date.getDate()).padStart(2, "0");
+    return `${year}-${month}-${day}`;
+  }
+
+  function shiftDateKey(dateKey, deltaDays) {
+    const [year, month, day] = dateKey.split("-").map(Number);
+    const shifted = new Date(year, month - 1, day + deltaDays);
+    return getLocalDateKey(shifted);
+  }
+
+  function dateKeyToDate(dateKey) {
+    const [year, month, day] = dateKey.split("-").map(Number);
+    return new Date(year, month - 1, day);
+  }
+
+  function formatDisplayDate(date = new Date()) {
+    return date.toLocaleDateString(undefined, {
+      weekday: "long",
+      month: "short",
+      day: "numeric",
+    });
+  }
+
+  function getGreeting(date = new Date()) {
+    const hour = date.getHours();
+    if (hour < 12) return "Good morning";
+    if (hour < 17) return "Good afternoon";
+    return "Good evening";
+  }
+
+  function getEveningCountdown(now = new Date()) {
+    const hour = now.getHours();
+    if (hour < EVENING_START_HOUR) {
+      return { active: false, minutesLeft: 0, label: "" };
+    }
+    const nextMidnight = new Date(
+      now.getFullYear(),
+      now.getMonth(),
+      now.getDate() + 1,
+      0,
+      0,
+      0,
+      0
+    );
+    const msLeft = Math.max(0, nextMidnight.getTime() - now.getTime());
+    const minutesLeft = Math.max(1, Math.ceil(msLeft / 60000));
+    const hours = Math.floor(minutesLeft / 60);
+    const mins = minutesLeft % 60;
+    const label = hours > 0 ? `${hours}h ${mins}m left` : `${mins}m left`;
+    return { active: true, minutesLeft, label };
+  }
+
+  // --- Pure Streak, Mini Save, Progress & 7-Day History Logic ---
+
+  function normalizeHistory(rawHistory, legacyCompletedDates) {
+    const history = {};
+    if (Array.isArray(legacyCompletedDates)) {
+      legacyCompletedDates.forEach((d) => {
+        if (typeof d === "string" && /^\d{4}-\d{2}-\d{2}$/.test(d)) {
+          history[d] = "full";
+        }
+      });
+    }
+    if (rawHistory && typeof rawHistory === "object" && !Array.isArray(rawHistory)) {
+      Object.entries(rawHistory).forEach(([dateKey, status]) => {
+        if (
+          /^\d{4}-\d{2}-\d{2}$/.test(dateKey) &&
+          (status === "full" || status === "mini")
+        ) {
+          history[dateKey] = status;
+        }
+      });
+    }
+    return history;
+  }
+
+  function getHabitStatus(habit, dateKey) {
+    const history = habit && habit.history ? habit.history : {};
+    const status = history[dateKey];
+    return status === "full" || status === "mini" ? status : null;
+  }
+
+  function isCompletedOn(habit, dateKey) {
+    return getHabitStatus(habit, dateKey) !== null;
+  }
+
+  /**
+   * Counts consecutive "full" or "mini" days up to today (or yesterday if pending today).
+   */
+  function computeStreak(history, todayKey) {
+    const map = normalizeHistory(history);
+    const yesterdayKey = shiftDateKey(todayKey, -1);
+
+    let cursor = null;
+    if (map[todayKey]) {
+      cursor = todayKey;
+    } else if (map[yesterdayKey]) {
+      cursor = yesterdayKey;
+    } else {
+      return 0;
+    }
+
+    let streak = 0;
+    while (map[cursor]) {
+      streak += 1;
+      cursor = shiftDateKey(cursor, -1);
+    }
+    return streak;
+  }
+
+  /**
+   * Counts how many consecutive days immediately BEFORE `todayKey` used a Mini Save.
+   */
+  function getConsecutiveMinisBefore(history, todayKey) {
+    const map = normalizeHistory(history);
+    let count = 0;
+    let cursor = shiftDateKey(todayKey, -1);
+    while (map[cursor] === "mini") {
+      count += 1;
+      cursor = shiftDateKey(cursor, -1);
+    }
+    return count;
+  }
+
+  /**
+   * Option A: max 2 Mini Saves in a row.
+   * If already mini today, toggling it off is always allowed.
+   */
+  function canUseMiniToday(habit, todayKey) {
+    if (getHabitStatus(habit, todayKey) === "mini") return true;
+    return getConsecutiveMinisBefore(habit.history, todayKey) < MAX_CONSECUTIVE_MINIS;
+  }
+
+  function isStreakAtRisk(habit, todayKey) {
+    if (getHabitStatus(habit, todayKey) !== null) return false;
+    return computeStreak(habit.history, todayKey) > 0;
+  }
+
+  function setHabitStatusForDate(habit, dateKey, targetStatus) {
+    const history = normalizeHistory(habit.history);
+    const current = history[dateKey] || null;
+
+    if (targetStatus === "mini" && current !== "mini") {
+      if (getConsecutiveMinisBefore(history, dateKey) >= MAX_CONSECUTIVE_MINIS) {
+        return { habit, blocked: true };
+      }
+    }
+
+    if (current === targetStatus || targetStatus === null) {
+      delete history[dateKey];
+    } else {
+      history[dateKey] = targetStatus;
+    }
+
+    return {
+      habit: {
+        ...habit,
+        history,
+      },
+      blocked: false,
+    };
+  }
+
+  function toggleHabitForDate(habit, dateKey) {
+    return setHabitStatusForDate(habit, dateKey, "full").habit;
+  }
+
+  /**
+   * Computes Option A daily score:
+   * Full Win = 1.0, Mini Save = 0.5, Pending = 0.
+   */
+  function computeDailyProgress(habits, dateKey) {
+    const total = habits.length;
+    let fullCount = 0;
+    let miniCount = 0;
+
+    habits.forEach((h) => {
+      const status = getHabitStatus(h, dateKey);
+      if (status === "full") fullCount += 1;
+      else if (status === "mini") miniCount += 1;
+    });
+
+    const closedCount = fullCount + miniCount;
+    const pendingCount = total - closedCount;
+    const score = fullCount + miniCount * 0.5;
+    const pct = total === 0 ? 0 : Math.round((score / total) * 100);
+    const fullPct = total === 0 ? 0 : (fullCount / total) * 100;
+    const miniPct = total === 0 ? 0 : (miniCount * 0.5 / total) * 100;
+    const allFull = total > 0 && fullCount === total;
+    const allClosed = total > 0 && closedCount === total;
+
+    return {
+      total,
+      fullCount,
+      miniCount,
+      closedCount,
+      pendingCount,
+      score,
+      pct,
+      fullPct,
+      miniPct,
+      allFull,
+      allClosed,
+    };
+  }
+
+  function getLast7DaysSummary(habits, todayKey) {
+    const days = [];
+    const total = habits.length;
+
+    for (let offset = -6; offset <= 0; offset += 1) {
+      const dateKey = shiftDateKey(todayKey, offset);
+      const dateObj = dateKeyToDate(dateKey);
+      const letter = dateObj
+        .toLocaleDateString(undefined, { weekday: "short" })
+        .slice(0, 1);
+      const fullLabel = dateObj.toLocaleDateString(undefined, {
+        weekday: "short",
+        month: "short",
+        day: "numeric",
+      });
+
+      const progress = computeDailyProgress(habits, dateKey);
+      let state = "none";
+      if (total > 0 && progress.allFull) {
+        state = "perfect";
+      } else if (total > 0 && progress.allClosed) {
+        state = "saved";
+      } else if (progress.closedCount > 0) {
+        state = "partial";
+      }
+
+      days.push({
+        dateKey,
+        letter,
+        fullLabel,
+        isToday: offset === 0,
+        state,
+        ...progress,
+      });
+    }
+
+    return days;
+  }
+
+  function createHabit(name, todayKey, fallback = "") {
+    const id =
+      typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+        ? crypto.randomUUID()
+        : `habit-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+
+    const cleanName = name.trim();
+    const cleanFallback =
+      typeof fallback === "string" && fallback.trim()
+        ? fallback.trim()
+        : KNOWN_FALLBACKS.get(cleanName.toLowerCase()) || "";
+
+    return {
+      id,
+      name: cleanName,
+      fallback: cleanFallback,
+      createdAt: todayKey,
+      history: {},
+    };
+  }
+
+  // Export pure helpers when loaded in Node for automated testing
+  if (typeof module !== "undefined" && module.exports) {
+    module.exports = {
+      getLocalDateKey,
+      shiftDateKey,
+      getEveningCountdown,
+      normalizeHistory,
+      getHabitStatus,
+      isCompletedOn,
+      computeStreak,
+      getConsecutiveMinisBefore,
+      canUseMiniToday,
+      isStreakAtRisk,
+      setHabitStatusForDate,
+      toggleHabitForDate,
+      computeDailyProgress,
+      getLast7DaysSummary,
+      createHabit,
+      MAX_CONSECUTIVE_MINIS,
+    };
+    return;
+  }
+
+  // --- Browser State & Persistence ---
+
+  let currentDayKey = getLocalDateKey();
+  let state = loadState(currentDayKey);
+  let lastDeleted = null;
+  let editingFallbackId = null;
+  let toastTimer = null;
+  let saveFlashTimer = null;
+
+  function loadState(todayKey) {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEY);
+      if (!raw) {
+        const initial = {
+          lastActiveDate: todayKey,
+          habits: DEFAULT_HABITS.map((item) =>
+            createHabit(item.name, todayKey, item.fallback)
+          ),
+        };
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(initial));
+        return initial;
+      }
+
+      const parsed = JSON.parse(raw);
+      const habits = Array.isArray(parsed.habits)
+        ? parsed.habits
+            .filter((h) => h && typeof h.name === "string" && h.name.trim())
+            .map((h) => {
+              const cleanName = h.name.trim();
+              const existingFallback =
+                typeof h.fallback === "string" ? h.fallback.trim() : "";
+              const fallback =
+                existingFallback ||
+                KNOWN_FALLBACKS.get(cleanName.toLowerCase()) ||
+                "";
+
+              return {
+                id:
+                  typeof h.id === "string"
+                    ? h.id
+                    : createHabit(cleanName, todayKey).id,
+                name: cleanName,
+                fallback,
+                createdAt:
+                  typeof h.createdAt === "string" ? h.createdAt : todayKey,
+                history: normalizeHistory(h.history, h.completedDates),
+              };
+            })
+        : [];
+
+      const nextState = {
+        lastActiveDate: todayKey,
+        habits,
+      };
+
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(nextState));
+      return nextState;
+    } catch {
+      return {
+        lastActiveDate: todayKey,
+        habits: DEFAULT_HABITS.map((item) =>
+          createHabit(item.name, todayKey, item.fallback)
+        ),
+      };
+    }
+  }
+
+  function saveState(flash = true) {
+    state.lastActiveDate = currentDayKey;
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+      if (flash) {
+        flashSavedIndicator();
+      }
+    } catch {
+      // Ignore storage quota or private-mode errors gracefully
+    }
+  }
+
+  // --- DOM Elements ---
+
+  const faviconEl = document.getElementById("favicon");
+  const greetingEl = document.getElementById("greeting-text");
+  const todayDateEl = document.getElementById("today-date");
+  const progressBadgeEl = document.getElementById("progress-badge");
+  const progressCountEl = document.getElementById("progress-count");
+  const progressPctEl = document.getElementById("progress-pct");
+  const eveningBannerEl = document.getElementById("evening-banner");
+  const eveningTextEl = document.getElementById("evening-text");
+  const eveningTimerEl = document.getElementById("evening-timer");
+  const progressTrackEl = document.getElementById("progress-track");
+  const progressFillFullEl = document.getElementById("progress-fill-full");
+  const progressFillMiniEl = document.getElementById("progress-fill-mini");
+  const progressCaptionEl = document.getElementById("progress-caption");
+  const historyDotsEl = document.getElementById("history-dots");
+
+  const addFormEl = document.getElementById("add-form");
+  const habitInputEl = document.getElementById("habit-input");
+  const fallbackInputEl = document.getElementById("fallback-input");
+  const ideasToggleEl = document.getElementById("ideas-toggle");
+  const ideasDrawerEl = document.getElementById("ideas-drawer");
+  const ideasGroupsEl = document.getElementById("ideas-groups");
+  const saveIndicatorEl = document.getElementById("save-indicator");
+
+  const habitListEl = document.getElementById("habit-list");
+  const emptyStateEl = document.getElementById("empty-state");
+  const bestStreakEl = document.getElementById("best-streak");
+
+  const toastEl = document.getElementById("toast");
+  const toastTextEl = document.getElementById("toast-text");
+  const toastUndoEl = document.getElementById("toast-undo");
+
+  const FAVICON_GREEN =
+    "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='9' fill='%2316a34a'/%3E%3Cpath d='M9.5 16.5l4.2 4.2L22.5 11.8' fill='none' stroke='%23ffffff' stroke-width='3.2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E";
+  const FAVICON_AMBER =
+    "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='9' fill='%23f59e0b'/%3E%3Ccircle cx='16' cy='16' r='6.5' fill='none' stroke='%23ffffff' stroke-width='2.8'/%3E%3Cpath d='M16 12.6v3.8l2.5 1.7' fill='none' stroke='%23ffffff' stroke-width='2.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E";
+
+  function flashSavedIndicator() {
+    saveIndicatorEl.textContent = "Saved";
+    saveIndicatorEl.classList.add("is-flash");
+    clearTimeout(saveFlashTimer);
+    saveFlashTimer = setTimeout(() => {
+      saveIndicatorEl.textContent = "Saved automatically";
+      saveIndicatorEl.classList.remove("is-flash");
+    }, 1400);
+  }
+
+  function showToast(message, showUndo = true) {
+    toastTextEl.textContent = message;
+    toastUndoEl.hidden = !showUndo;
+    toastEl.hidden = false;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => {
+      toastEl.hidden = true;
+      lastDeleted = null;
+    }, 5000);
+  }
+
+  function formatScore(score) {
+    return Number.isInteger(score) ? String(score) : score.toFixed(1);
+  }
+
+  // --- SVG Factories ---
+
+  function createFlameSvg() {
+    const svgNS = "http://www.w3.org/2000/svg";
+    const svg = document.createElementNS(svgNS, "svg");
+    svg.setAttribute("viewBox", "0 0 16 16");
+    svg.setAttribute("fill", "currentColor");
+    svg.setAttribute("aria-hidden", "true");
+    svg.classList.add("streak-flame");
+
+    const path = document.createElementNS(svgNS, "path");
+    path.setAttribute(
+      "d",
+      "M8.6 1.6c.2 1.8-.8 3-1.7 3.9-.9.9-1.9 1.9-1.9 3.6 0 1.7 1.3 3.1 3 3.1s3-1.4 3-3.1c0-.9-.4-1.8-1-2.5.1.8-.3 1.5-.9 1.8.4-1.5.2-3.4-.5-6.8Zm-.6 12.9A4.8 4.8 0 0 1 3.2 9.7c0-2.4 1.4-3.9 2.5-5 1-1 1.7-1.8 1.5-3.3a.5.5 0 0 1 .8-.5c2.2 1.7 3.3 4.2 3.1 6.5.5-.4.8-1 .9-1.6a.5.5 0 0 1 .9-.2c.7 1.1 1.1 2.4 1.1 4.1a4.8 4.8 0 0 1-6 4.8Z"
+    );
+    svg.appendChild(path);
+    return svg;
+  }
+
+  function createCheckSvg(size = 12) {
+    const svgNS = "http://www.w3.org/2000/svg";
+    const svg = document.createElementNS(svgNS, "svg");
+    svg.setAttribute("width", String(size));
+    svg.setAttribute("height", String(size));
+    svg.setAttribute("viewBox", "0 0 12 12");
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("aria-hidden", "true");
+
+    const path = document.createElementNS(svgNS, "path");
+    path.setAttribute("d", "M2.3 6.3 4.8 8.8 9.7 3.5");
+    path.setAttribute("stroke", "currentColor");
+    path.setAttribute("stroke-width", "2.1");
+    path.setAttribute("stroke-linecap", "round");
+    path.setAttribute("stroke-linejoin", "round");
+    svg.appendChild(path);
+    return svg;
+  }
+
+  function createBoltSvg(size = 12) {
+    const svgNS = "http://www.w3.org/2000/svg";
+    const svg = document.createElementNS(svgNS, "svg");
+    svg.setAttribute("width", String(size));
+    svg.setAttribute("height", String(size));
+    svg.setAttribute("viewBox", "0 0 16 16");
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("aria-hidden", "true");
+
+    const path = document.createElementNS(svgNS, "path");
+    path.setAttribute("d", "M9.1 1.7 3.7 9h4l-.8 5.3L12.3 7h-4l.8-5.3Z");
+    path.setAttribute("stroke", "currentColor");
+    path.setAttribute("stroke-width", "1.6");
+    path.setAttribute("stroke-linejoin", "round");
+    svg.appendChild(path);
+    return svg;
+  }
+
+  function createRemoveSvg() {
+    const svgNS = "http://www.w3.org/2000/svg";
+    const svg = document.createElementNS(svgNS, "svg");
+    svg.setAttribute("width", "14");
+    svg.setAttribute("height", "14");
+    svg.setAttribute("viewBox", "0 0 14 14");
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("aria-hidden", "true");
+
+    const path = document.createElementNS(svgNS, "path");
+    path.setAttribute("d", "M3.75 3.75 10.25 10.25M10.25 3.75 3.75 10.25");
+    path.setAttribute("stroke", "currentColor");
+    path.setAttribute("stroke-width", "1.6");
+    path.setAttribute("stroke-linecap", "round");
+    svg.appendChild(path);
+    return svg;
+  }
+
+  // --- Rendering ---
+
+  function renderHeader() {
+    const now = new Date();
+    greetingEl.textContent = getGreeting(now);
+    todayDateEl.textContent = formatDisplayDate(now);
+  }
+
+  function renderProgressAndEvening() {
+    const now = new Date();
+    const progress = computeDailyProgress(state.habits, currentDayKey);
+    const evening = getEveningCountdown(now);
+    const atRiskCount = state.habits.filter((h) =>
+      isStreakAtRisk(h, currentDayKey)
+    ).length;
+
+    const isSavedOnly = progress.allClosed && !progress.allFull;
+
+    progressCountEl.textContent = `${formatScore(progress.score)} / ${progress.total}`;
+    progressPctEl.textContent = `${progress.pct}%`;
+    progressBadgeEl.classList.toggle("is-complete", progress.allFull);
+    progressBadgeEl.classList.toggle("is-saved", isSavedOnly);
+    progressBadgeEl.title =
+      progress.miniCount > 0
+        ? `${progress.fullCount} full (1 pt each) + ${progress.miniCount} mini (0.5 pt each)`
+        : `${progress.fullCount} of ${progress.total} completed`;
+
+    progressFillFullEl.style.width = `${progress.fullPct}%`;
+    progressFillFullEl.classList.toggle("is-complete", progress.allFull);
+    progressFillMiniEl.style.width = `${progress.miniPct}%`;
+    progressTrackEl.setAttribute("aria-valuenow", String(progress.pct));
+
+    if (progress.total === 0) {
+      progressCaptionEl.textContent = "Add a few small habits to start your day.";
+    } else if (progress.allFull) {
+      progressCaptionEl.textContent = "Perfect day! All habits completed in full.";
+    } else if (isSavedOnly) {
+      progressCaptionEl.textContent =
+        "Day saved—all streaks protected! Tap any ⚡ habit to upgrade to full.";
+    } else if (progress.closedCount === 0) {
+      progressCaptionEl.textContent =
+        "Tap a habit for a full win, or use ⚡ Mini on tough days.";
+    } else {
+      progressCaptionEl.textContent = `${progress.pendingCount} ${
+        progress.pendingCount === 1 ? "habit" : "habits"
+      } left today${
+        progress.miniCount > 0
+          ? ` (${progress.miniCount} saved with Mini)`
+          : ""
+      }.`;
+    }
+    progressCaptionEl.classList.toggle("is-complete", progress.allFull);
+    progressCaptionEl.classList.toggle("is-saved", isSavedOnly);
+
+    // Evening countdown banner (after 8:00 PM when habits are still pending)
+    const showEvening = evening.active && progress.pendingCount > 0;
+    eveningBannerEl.hidden = !showEvening;
+    if (showEvening) {
+      if (atRiskCount > 0) {
+        eveningTextEl.textContent = `${atRiskCount} ${
+          atRiskCount === 1 ? "streak" : "streaks"
+        } at risk — finish full or tap ⚡ Mini to save`;
+      } else {
+        eveningTextEl.textContent = `${progress.pendingCount} ${
+          progress.pendingCount === 1 ? "habit" : "habits"
+        } still open tonight — finish or tap ⚡ Mini`;
+      }
+      eveningTimerEl.textContent = evening.label;
+    }
+
+    // Pinned tab title & favicon awareness
+    if (faviconEl) {
+      faviconEl.href = showEvening ? FAVICON_AMBER : FAVICON_GREEN;
+    }
+
+    if (progress.total === 0) {
+      document.title = "Daily Habits";
+    } else if (progress.allFull) {
+      document.title = `✓ ${progress.total}/${progress.total} · Daily Habits`;
+    } else if (isSavedOnly) {
+      document.title = `⚡ ${formatScore(progress.score)}/${progress.total} · Daily Habits`;
+    } else if (showEvening) {
+      document.title = `⏳ ${progress.pendingCount} left · Daily Habits`;
+    } else {
+      document.title = `${formatScore(progress.score)}/${progress.total} · Daily Habits`;
+    }
+  }
+
+  function renderHistoryDots() {
+    const days = getLast7DaysSummary(state.habits, currentDayKey);
+    historyDotsEl.innerHTML = "";
+
+    days.forEach((day) => {
+      const col = document.createElement("div");
+      col.className = `history-day${day.isToday ? " is-today" : ""}`;
+
+      const dot = document.createElement("span");
+      dot.className = `history-dot is-${day.state}${day.isToday ? " is-today" : ""}`;
+
+      if (day.state === "perfect") {
+        dot.appendChild(createCheckSvg(10));
+      } else if (day.state === "saved") {
+        dot.appendChild(createBoltSvg(10));
+      }
+
+      const statusText =
+        day.state === "perfect"
+          ? `Perfect day (${day.fullCount}/${day.total} full)`
+          : day.state === "saved"
+          ? `Day saved (${day.fullCount} full, ${day.miniCount} mini · ${day.pct}%)`
+          : day.state === "partial"
+          ? `Partial (${day.fullCount} full, ${day.miniCount} mini · ${day.pct}%)`
+          : "No habits logged";
+
+      dot.title = `${day.fullLabel}: ${statusText}`;
+      dot.setAttribute("aria-label", `${day.fullLabel}: ${statusText}`);
+
+      const letter = document.createElement("span");
+      letter.className = "history-day-letter";
+      letter.textContent = day.letter;
+
+      col.append(dot, letter);
+      historyDotsEl.appendChild(col);
+    });
+  }
+
+  function renderHabits() {
+    habitListEl.innerHTML = "";
+    const hasHabits = state.habits.length > 0;
+    emptyStateEl.hidden = hasHabits;
+
+    const eveningActive = getEveningCountdown(new Date()).active;
+    let highestStreak = 0;
+
+    state.habits.forEach((habit) => {
+      const status = getHabitStatus(habit, currentDayKey);
+      const isFull = status === "full";
+      const isMini = status === "mini";
+      const streak = computeStreak(habit.history, currentDayKey);
+      const atRisk = eveningActive && isStreakAtRisk(habit, currentDayKey);
+      const miniAllowed = canUseMiniToday(habit, currentDayKey);
+      const minisBefore = getConsecutiveMinisBefore(habit.history, currentDayKey);
+
+      if (streak > highestStreak) highestStreak = streak;
+
+      const li = document.createElement("li");
+      li.className = `habit-item${isFull ? " is-done" : ""}${
+        isMini ? " is-mini" : ""
+      }${atRisk ? " is-at-risk" : ""}`;
+      li.dataset.id = habit.id;
+
+      // Top row: checkbox + name + streak badge + remove
+      const mainRow = document.createElement("div");
+      mainRow.className = "habit-main";
+
+      const toggleBtn = document.createElement("button");
+      toggleBtn.type = "button";
+      toggleBtn.className = "habit-toggle";
+      toggleBtn.setAttribute("role", "checkbox");
+      toggleBtn.setAttribute("aria-checked", isFull ? "true" : isMini ? "mixed" : "false");
+      toggleBtn.title = isMini
+        ? "Click to upgrade to Full Win (100%)"
+        : isFull
+        ? "Mark as pending"
+        : "Mark Full Win (100%)";
+
+      const checkCircle = document.createElement("span");
+      checkCircle.className = "check-circle";
+      checkCircle.appendChild(isMini ? createBoltSvg(12) : createCheckSvg(12));
+
+      const nameSpan = document.createElement("span");
+      nameSpan.className = "habit-name";
+      nameSpan.textContent = habit.name;
+
+      toggleBtn.append(checkCircle, nameSpan);
+      toggleBtn.addEventListener("click", () => handleFullToggle(habit.id));
+
+      // Streak badge
+      const streakBadge = document.createElement("span");
+      streakBadge.className = `streak-badge${streak > 0 ? " has-streak" : ""}${
+        atRisk ? " is-risk" : ""
+      }`;
+      streakBadge.title =
+        streak === 0
+          ? "No active streak yet"
+          : atRisk
+          ? `${streak}-day streak at risk tonight`
+          : `${streak} ${streak === 1 ? "day" : "days"} in a row`;
+      streakBadge.append(
+        createFlameSvg(),
+        document.createTextNode(atRisk ? `${streak}d · risk` : `${streak}d`)
+      );
+
+      // Remove button
+      const removeBtn = document.createElement("button");
+      removeBtn.type = "button";
+      removeBtn.className = "remove-btn";
+      removeBtn.setAttribute("aria-label", `Remove "${habit.name}"`);
+      removeBtn.title = "Remove habit";
+      removeBtn.appendChild(createRemoveSvg());
+      removeBtn.addEventListener("click", () => handleRemoveHabit(habit.id));
+
+      mainRow.append(toggleBtn, streakBadge, removeBtn);
+      li.appendChild(mainRow);
+
+      // Sub-row for Easier Mini Fallback (visible when pending or Mini-saved, or while editing fallback)
+      if (!isFull || editingFallbackId === habit.id) {
+        const subRow = document.createElement("div");
+        subRow.className = "habit-sub";
+
+        if (editingFallbackId === habit.id) {
+          const editForm = document.createElement("form");
+          editForm.className = "inline-fallback-form";
+
+          const input = document.createElement("input");
+          input.type = "text";
+          input.maxLength = 60;
+          input.className = "inline-fallback-input";
+          input.value = habit.fallback || "";
+          input.placeholder = "e.g., Read 2 pages";
+          input.setAttribute("aria-label", `Edit Mini fallback for ${habit.name}`);
+
+          const saveBtn = document.createElement("button");
+          saveBtn.type = "submit";
+          saveBtn.className = "inline-fallback-save";
+          saveBtn.textContent = "Save";
+
+          editForm.addEventListener("submit", (e) => {
+            e.preventDefault();
+            handleUpdateFallback(habit.id, input.value);
+          });
+
+          input.addEventListener("keydown", (e) => {
+            if (e.key === "Escape") {
+              editingFallbackId = null;
+              renderHabits();
+            }
+          });
+
+          editForm.append(input, saveBtn);
+          subRow.appendChild(editForm);
+
+          setTimeout(() => {
+            input.focus();
+            input.select();
+          }, 0);
+        } else {
+          const fallbackLabel = habit.fallback || "Mini version";
+          const miniBtn = document.createElement("button");
+          miniBtn.type = "button";
+          miniBtn.className = `mini-btn${isMini ? " is-active" : ""}`;
+          miniBtn.disabled = !miniAllowed;
+
+          miniBtn.appendChild(createBoltSvg(12));
+          if (isMini) {
+            miniBtn.appendChild(
+              document.createTextNode(`Saved: ${fallbackLabel}`)
+            );
+            miniBtn.title = "Mini Save active (50% credit). Click to undo, or click the main circle to upgrade to Full.";
+          } else if (!miniAllowed) {
+            miniBtn.appendChild(document.createTextNode("Full win needed today"));
+            miniBtn.title =
+              "You already used 2 Mini Saves in a row—complete the full habit today to keep your streak!";
+          } else {
+            miniBtn.appendChild(document.createTextNode(`Mini: ${fallbackLabel}`));
+            miniBtn.title = `Log easier fallback (50% progress, keeps streak alive${
+              minisBefore === 1 ? " · last Mini before a Full Win is required" : ""
+            })`;
+          }
+
+          miniBtn.addEventListener("click", () => handleMiniToggle(habit.id));
+
+          const rightControls = document.createElement("div");
+          rightControls.style.display = "inline-flex";
+          rightControls.style.alignItems = "center";
+          rightControls.style.gap = "6px";
+
+          if (isMini) {
+            const hint = document.createElement("span");
+            hint.className = "mini-hint";
+            hint.textContent = "50% · tap circle for full";
+            rightControls.appendChild(hint);
+          } else if (!miniAllowed) {
+            const hint = document.createElement("span");
+            hint.className = "mini-hint";
+            hint.textContent = "2/2 minis used";
+            rightControls.appendChild(hint);
+          } else {
+            const editBtn = document.createElement("button");
+            editBtn.type = "button";
+            editBtn.className = "edit-fallback-btn";
+            editBtn.textContent = habit.fallback ? "Edit" : "+ Set fallback";
+            editBtn.addEventListener("click", () => {
+              editingFallbackId = habit.id;
+              renderHabits();
+            });
+            rightControls.appendChild(editBtn);
+          }
+
+          subRow.append(miniBtn, rightControls);
+        }
+
+        li.appendChild(subRow);
+      }
+
+      habitListEl.appendChild(li);
+    });
+
+    if (highestStreak > 0) {
+      bestStreakEl.hidden = false;
+      bestStreakEl.textContent = `Top streak: ${highestStreak} ${
+        highestStreak === 1 ? "day" : "days"
+      }`;
+    } else {
+      bestStreakEl.hidden = true;
+    }
+  }
+
+  function renderIdeas() {
+    const existingNames = new Set(
+      state.habits.map((h) => h.name.trim().toLowerCase())
+    );
+    ideasGroupsEl.innerHTML = "";
+
+    HABIT_IDEAS.forEach((group) => {
+      const wrap = document.createElement("div");
+
+      const heading = document.createElement("p");
+      heading.className = "ideas-group-title";
+      heading.textContent = group.category;
+
+      const chips = document.createElement("div");
+      chips.className = "ideas-chips";
+
+      group.items.forEach((idea) => {
+        const added = existingNames.has(idea.name.toLowerCase());
+        const chip = document.createElement("button");
+        chip.type = "button";
+        chip.className = "idea-chip";
+        chip.disabled = added;
+        chip.title = `Mini fallback: ${idea.fallback}`;
+        chip.textContent = added ? `✓ ${idea.name}` : `+ ${idea.name}`;
+        chip.addEventListener("click", () => {
+          addHabit(idea.name, idea.fallback);
+        });
+        chips.appendChild(chip);
+      });
+
+      wrap.append(heading, chips);
+      ideasGroupsEl.appendChild(wrap);
+    });
+  }
+
+  function renderAll() {
+    renderHeader();
+    renderProgressAndEvening();
+    renderHistoryDots();
+    renderHabits();
+    renderIdeas();
+  }
+
+  // --- Actions ---
+
+  function addHabit(rawName, rawFallback = "") {
+    const name = rawName.trim();
+    if (!name) return false;
+
+    const duplicate = state.habits.some(
+      (h) => h.name.trim().toLowerCase() === name.toLowerCase()
+    );
+    if (duplicate) {
+      showToast(`"${name}" is already on your list.`, false);
+      return false;
+    }
+
+    state.habits.push(createHabit(name, currentDayKey, rawFallback));
+    saveState(true);
+    renderAll();
+    return true;
+  }
+
+  function handleFullToggle(id) {
+    checkForNewDay();
+    state.habits = state.habits.map((habit) =>
+      habit.id === id
+        ? setHabitStatusForDate(habit, currentDayKey, "full").habit
+        : habit
+    );
+    saveState(true);
+    renderProgressAndEvening();
+    renderHistoryDots();
+    renderHabits();
+  }
+
+  function handleMiniToggle(id) {
+    checkForNewDay();
+    let wasBlocked = false;
+
+    state.habits = state.habits.map((habit) => {
+      if (habit.id !== id) return habit;
+      const result = setHabitStatusForDate(habit, currentDayKey, "mini");
+      if (result.blocked) {
+        wasBlocked = true;
+        return habit;
+      }
+      return result.habit;
+    });
+
+    if (wasBlocked) {
+      showToast(
+        "2 Mini Saves used in a row—complete the full habit today to keep your streak!",
+        false
+      );
+      return;
+    }
+
+    saveState(true);
+    renderProgressAndEvening();
+    renderHistoryDots();
+    renderHabits();
+  }
+
+  function handleUpdateFallback(id, rawFallback) {
+    state.habits = state.habits.map((habit) =>
+      habit.id === id
+        ? { ...habit, fallback: rawFallback.trim() }
+        : habit
+    );
+    editingFallbackId = null;
+    saveState(true);
+    renderHabits();
+  }
+
+  function handleRemoveHabit(id) {
+    const index = state.habits.findIndex((h) => h.id === id);
+    if (index === -1) return;
+
+    const [removed] = state.habits.splice(index, 1);
+    if (editingFallbackId === id) editingFallbackId = null;
+    lastDeleted = { habit: removed, index };
+    saveState(true);
+    renderAll();
+    showToast(`Removed "${removed.name}"`, true);
+  }
+
+  function handleUndoDelete() {
+    if (!lastDeleted) return;
+    const { habit, index } = lastDeleted;
+    const insertAt = Math.min(index, state.habits.length);
+    state.habits.splice(insertAt, 0, habit);
+    lastDeleted = null;
+    toastEl.hidden = true;
+    clearTimeout(toastTimer);
+    saveState(true);
+    renderAll();
+  }
+
+  // --- Automatic Daily Reset & Live Clock ---
+
+  function checkForNewDay() {
+    const latestDayKey = getLocalDateKey();
+    if (latestDayKey !== currentDayKey) {
+      currentDayKey = latestDayKey;
+      saveState(false);
+      renderAll();
+      showToast("New day started—yesterday's checkmarks cleared!", false);
+      return true;
+    }
+    return false;
+  }
+
+  function tickClock() {
+    if (!checkForNewDay()) {
+      renderHeader();
+      renderProgressAndEvening();
+      renderHabits();
+    }
+  }
+
+  // --- Event Listeners ---
+
+  addFormEl.addEventListener("submit", (event) => {
+    event.preventDefault();
+    if (addHabit(habitInputEl.value, fallbackInputEl.value)) {
+      habitInputEl.value = "";
+      fallbackInputEl.value = "";
+      habitInputEl.focus();
+    }
+  });
+
+  ideasToggleEl.addEventListener("click", () => {
+    const isExpanded = ideasToggleEl.getAttribute("aria-expanded") === "true";
+    ideasToggleEl.setAttribute("aria-expanded", String(!isExpanded));
+    ideasDrawerEl.hidden = isExpanded;
+  });
+
+  toastUndoEl.addEventListener("click", handleUndoDelete);
+
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") {
+      tickClock();
+    }
+  });
+
+  setInterval(tickClock, 30 * 1000);
+
+  // Initial render
+  renderAll();
+})();
