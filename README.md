@@ -25,6 +25,13 @@ index.html + app.js   -->  server.js (/api/habits)  --> db.js -> data/habits.db
 - **Evening countdown**: After 8:00 PM local time, pending habits trigger a live countdown to midnight and highlight active streaks at risk.
 - **Automatic migration**: When you first connect to the SQLite backend, any habits previously saved in your browser's `localStorage` automatically import into `data/habits.db`.
 
+## Documentation
+
+See the [`docs/`](./docs/README.md) folder for the full project plan and guides:
+- [Product Plan & Roadmap](./docs/product-plan.md)
+- [Beginner Architecture Guide](./docs/architecture.md)
+- [Mobile & Cloud Deployment Roadmap](./docs/deployment-roadmap.md)
+
 ## Running Locally
 
 Requires Node.js 22.5+ (no `npm install` needed—uses Node's built-in HTTP server and SQLite driver!):
