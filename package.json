@@ -1,0 +1,13 @@
+{
+  "name": "daily-habit-tracker",
+  "version": "2.0.0",
+  "description": "Single-card daily habit tracker with Node.js + SQLite backend, Mini fallbacks, 7-day history dots, and evening accountability countdown.",
+  "private": true,
+  "scripts": {
+    "start": "node --experimental-sqlite --no-warnings server.js",
+    "test": "node --experimental-sqlite --no-warnings test.js"
+  },
+  "engines": {
+    "node": ">=22.5.0"
+  }
+}

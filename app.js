@@ -143,9 +143,6 @@
     return getHabitStatus(habit, dateKey) !== null;
   }
 
-  /**
-   * Counts consecutive "full" or "mini" days up to today (or yesterday if pending today).
-   */
   function computeStreak(history, todayKey) {
     const map = normalizeHistory(history);
     const yesterdayKey = shiftDateKey(todayKey, -1);
@@ -167,9 +164,6 @@
     return streak;
   }
 
-  /**
-   * Counts how many consecutive days immediately BEFORE `todayKey` used a Mini Save.
-   */
   function getConsecutiveMinisBefore(history, todayKey) {
     const map = normalizeHistory(history);
     let count = 0;
@@ -181,10 +175,6 @@
     return count;
   }
 
-  /**
-   * Option A: max 2 Mini Saves in a row.
-   * If already mini today, toggling it off is always allowed.
-   */
   function canUseMiniToday(habit, todayKey) {
     if (getHabitStatus(habit, todayKey) === "mini") return true;
     return getConsecutiveMinisBefore(habit.history, todayKey) < MAX_CONSECUTIVE_MINIS;
@@ -224,10 +214,6 @@
     return setHabitStatusForDate(habit, dateKey, "full").habit;
   }
 
-  /**
-   * Computes Option A daily score:
-   * Full Win = 1.0, Mini Save = 0.5, Pending = 0.
-   */
   function computeDailyProgress(habits, dateKey) {
     const total = habits.length;
     let fullCount = 0;
@@ -346,64 +332,64 @@
     return;
   }
 
-  // --- Browser State & Persistence ---
+  // --- Browser State, Local Cache & Backend API Client ---
 
   let currentDayKey = getLocalDateKey();
-  let state = loadState(currentDayKey);
+  let useBackend = false;
+  let hasLocalCache = false;
+  let state = loadLocalCache(currentDayKey);
   let lastDeleted = null;
   let editingFallbackId = null;
   let toastTimer = null;
   let saveFlashTimer = null;
 
-  function loadState(todayKey) {
+  function normalizeHabitRecord(h, fallbackDateKey) {
+    const cleanName = h.name.trim();
+    const existingFallback =
+      typeof h.fallback === "string" ? h.fallback.trim() : "";
+    const fallback =
+      existingFallback || KNOWN_FALLBACKS.get(cleanName.toLowerCase()) || "";
+
+    return {
+      id:
+        typeof h.id === "string"
+          ? h.id
+          : createHabit(cleanName, fallbackDateKey).id,
+      name: cleanName,
+      fallback,
+      createdAt:
+        typeof h.createdAt === "string" ? h.createdAt : fallbackDateKey,
+      history: normalizeHistory(h.history, h.completedDates),
+    };
+  }
+
+  function loadLocalCache(todayKey) {
     try {
       const raw = localStorage.getItem(STORAGE_KEY);
       if (!raw) {
-        const initial = {
+        hasLocalCache = false;
+        return {
           lastActiveDate: todayKey,
           habits: DEFAULT_HABITS.map((item) =>
             createHabit(item.name, todayKey, item.fallback)
           ),
         };
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(initial));
-        return initial;
       }
 
+      hasLocalCache = true;
       const parsed = JSON.parse(raw);
       const habits = Array.isArray(parsed.habits)
         ? parsed.habits
             .filter((h) => h && typeof h.name === "string" && h.name.trim())
-            .map((h) => {
-              const cleanName = h.name.trim();
-              const existingFallback =
-                typeof h.fallback === "string" ? h.fallback.trim() : "";
-              const fallback =
-                existingFallback ||
-                KNOWN_FALLBACKS.get(cleanName.toLowerCase()) ||
-                "";
-
-              return {
-                id:
-                  typeof h.id === "string"
-                    ? h.id
-                    : createHabit(cleanName, todayKey).id,
-                name: cleanName,
-                fallback,
-                createdAt:
-                  typeof h.createdAt === "string" ? h.createdAt : todayKey,
-                history: normalizeHistory(h.history, h.completedDates),
-              };
-            })
+            .map((h) => normalizeHabitRecord(h, todayKey))
         : [];
 
-      const nextState = {
+      return {
         lastActiveDate: todayKey,
         habits,
       };
-
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(nextState));
-      return nextState;
     } catch {
+      hasLocalCache = false;
       return {
         lastActiveDate: todayKey,
         habits: DEFAULT_HABITS.map((item) =>
@@ -413,7 +399,7 @@
     }
   }
 
-  function saveState(flash = true) {
+  function saveLocalCache(flash = true) {
     state.lastActiveDate = currentDayKey;
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
@@ -422,6 +408,82 @@
       }
     } catch {
       // Ignore storage quota or private-mode errors gracefully
+    }
+  }
+
+  async function apiRequest(url, options = {}) {
+    const response = await fetch(url, {
+      headers: {
+        "Content-Type": "application/json",
+        ...(options.headers || {}),
+      },
+      ...options,
+    });
+
+    const contentType = response.headers.get("content-type") || "";
+    if (!contentType.includes("application/json")) {
+      throw new Error("Non-JSON response");
+    }
+
+    const data = await response.json();
+    if (!response.ok) {
+      const err = new Error(data.error || `HTTP ${response.status}`);
+      err.status = response.status;
+      err.data = data;
+      throw err;
+    }
+    return data;
+  }
+
+  /**
+   * Connects to our Node.js + SQLite backend on startup.
+   * - If the database is empty and the browser has existing localStorage habits,
+   *   migrates them automatically into SQLite so no history is lost.
+   * - If no backend is running (e.g. static GitHub Pages), keeps working locally.
+   */
+  async function initBackendSync() {
+    if (window.location.protocol === "file:") {
+      updateDefaultSaveLabel();
+      return;
+    }
+
+    try {
+      const data = await apiRequest("/api/habits");
+      useBackend = true;
+
+      if (!data.initialized && data.habits.length === 0) {
+        if (hasLocalCache && state.habits.length > 0) {
+          const imported = await apiRequest("/api/habits/import", {
+            method: "POST",
+            body: JSON.stringify({ habits: state.habits }),
+          });
+          state.habits = imported.habits.map((h) =>
+            normalizeHabitRecord(h, currentDayKey)
+          );
+          if (imported.imported) {
+            showToast("Migrated your habits into the SQLite database!", false);
+          }
+        } else {
+          const seeded = await apiRequest("/api/habits/seed", {
+            method: "POST",
+            body: JSON.stringify({ todayKey: currentDayKey }),
+          });
+          state.habits = seeded.habits.map((h) =>
+            normalizeHabitRecord(h, currentDayKey)
+          );
+        }
+      } else {
+        state.habits = data.habits.map((h) =>
+          normalizeHabitRecord(h, currentDayKey)
+        );
+      }
+
+      saveLocalCache(false);
+      updateDefaultSaveLabel();
+      renderAll();
+    } catch {
+      useBackend = false;
+      updateDefaultSaveLabel();
     }
   }
 
@@ -463,14 +525,20 @@
   const FAVICON_AMBER =
     "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='9' fill='%23f59e0b'/%3E%3Ccircle cx='16' cy='16' r='6.5' fill='none' stroke='%23ffffff' stroke-width='2.8'/%3E%3Cpath d='M16 12.6v3.8l2.5 1.7' fill='none' stroke='%23ffffff' stroke-width='2.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E";
 
+  function updateDefaultSaveLabel() {
+    saveIndicatorEl.textContent = useBackend
+      ? "Synced to SQLite"
+      : "Saved in browser";
+  }
+
   function flashSavedIndicator() {
-    saveIndicatorEl.textContent = "Saved";
+    saveIndicatorEl.textContent = useBackend ? "Saved to SQLite ✓" : "Saved";
     saveIndicatorEl.classList.add("is-flash");
     clearTimeout(saveFlashTimer);
     saveFlashTimer = setTimeout(() => {
-      saveIndicatorEl.textContent = "Saved automatically";
+      updateDefaultSaveLabel();
       saveIndicatorEl.classList.remove("is-flash");
-    }, 1400);
+    }, 1500);
   }
 
   function showToast(message, showUndo = true) {
@@ -616,7 +684,6 @@
     progressCaptionEl.classList.toggle("is-complete", progress.allFull);
     progressCaptionEl.classList.toggle("is-saved", isSavedOnly);
 
-    // Evening countdown banner (after 8:00 PM when habits are still pending)
     const showEvening = evening.active && progress.pendingCount > 0;
     eveningBannerEl.hidden = !showEvening;
     if (showEvening) {
@@ -632,7 +699,6 @@
       eveningTimerEl.textContent = evening.label;
     }
 
-    // Pinned tab title & favicon awareness
     if (faviconEl) {
       faviconEl.href = showEvening ? FAVICON_AMBER : FAVICON_GREEN;
     }
@@ -713,7 +779,6 @@
       }${atRisk ? " is-at-risk" : ""}`;
       li.dataset.id = habit.id;
 
-      // Top row: checkbox + name + streak badge + remove
       const mainRow = document.createElement("div");
       mainRow.className = "habit-main";
 
@@ -739,7 +804,6 @@
       toggleBtn.append(checkCircle, nameSpan);
       toggleBtn.addEventListener("click", () => handleFullToggle(habit.id));
 
-      // Streak badge
       const streakBadge = document.createElement("span");
       streakBadge.className = `streak-badge${streak > 0 ? " has-streak" : ""}${
         atRisk ? " is-risk" : ""
@@ -755,7 +819,6 @@
         document.createTextNode(atRisk ? `${streak}d · risk` : `${streak}d`)
       );
 
-      // Remove button
       const removeBtn = document.createElement("button");
       removeBtn.type = "button";
       removeBtn.className = "remove-btn";
@@ -767,7 +830,6 @@
       mainRow.append(toggleBtn, streakBadge, removeBtn);
       li.appendChild(mainRow);
 
-      // Sub-row for Easier Mini Fallback (visible when pending or Mini-saved, or while editing fallback)
       if (!isFull || editingFallbackId === habit.id) {
         const subRow = document.createElement("div");
         subRow.className = "habit-sub";
@@ -820,7 +882,8 @@
             miniBtn.appendChild(
               document.createTextNode(`Saved: ${fallbackLabel}`)
             );
-            miniBtn.title = "Mini Save active (50% credit). Click to undo, or click the main circle to upgrade to Full.";
+            miniBtn.title =
+              "Mini Save active (50% credit). Click to undo, or click the main circle to upgrade to Full.";
           } else if (!miniAllowed) {
             miniBtn.appendChild(document.createTextNode("Full win needed today"));
             miniBtn.title =
@@ -923,9 +986,9 @@
     renderIdeas();
   }
 
-  // --- Actions ---
+  // --- Actions (Talk to Backend SQLite API when active, fallback to localStorage) ---
 
-  function addHabit(rawName, rawFallback = "") {
+  async function addHabit(rawName, rawFallback = "") {
     const name = rawName.trim();
     if (!name) return false;
 
@@ -937,32 +1000,67 @@
       return false;
     }
 
-    state.habits.push(createHabit(name, currentDayKey, rawFallback));
-    saveState(true);
+    const fallback =
+      typeof rawFallback === "string" && rawFallback.trim()
+        ? rawFallback.trim()
+        : KNOWN_FALLBACKS.get(name.toLowerCase()) || "";
+
+    if (useBackend) {
+      try {
+        const { habit } = await apiRequest("/api/habits", {
+          method: "POST",
+          body: JSON.stringify({
+            name,
+            fallback,
+            createdAt: currentDayKey,
+          }),
+        });
+        state.habits.push(normalizeHabitRecord(habit, currentDayKey));
+        saveLocalCache(true);
+        renderAll();
+        return true;
+      } catch (err) {
+        showToast(err.message || "Could not save habit.", false);
+        return false;
+      }
+    }
+
+    state.habits.push(createHabit(name, currentDayKey, fallback));
+    saveLocalCache(true);
     renderAll();
     return true;
   }
 
-  function handleFullToggle(id) {
+  async function applyLogStatus(id, targetStatus) {
     checkForNewDay();
-    state.habits = state.habits.map((habit) =>
-      habit.id === id
-        ? setHabitStatusForDate(habit, currentDayKey, "full").habit
-        : habit
-    );
-    saveState(true);
-    renderProgressAndEvening();
-    renderHistoryDots();
-    renderHabits();
-  }
 
-  function handleMiniToggle(id) {
-    checkForNewDay();
+    if (useBackend) {
+      try {
+        const { habit } = await apiRequest(
+          `/api/habits/${encodeURIComponent(id)}/logs/${currentDayKey}`,
+          {
+            method: "PUT",
+            body: JSON.stringify({ status: targetStatus }),
+          }
+        );
+        state.habits = state.habits.map((h) =>
+          h.id === id ? normalizeHabitRecord(habit, currentDayKey) : h
+        );
+        saveLocalCache(true);
+        renderProgressAndEvening();
+        renderHistoryDots();
+        renderHabits();
+        return;
+      } catch (err) {
+        showToast(err.message || "Could not update habit.", false);
+        return;
+      }
+    }
+
     let wasBlocked = false;
-
     state.habits = state.habits.map((habit) => {
       if (habit.id !== id) return habit;
-      const result = setHabitStatusForDate(habit, currentDayKey, "mini");
+      const result = setHabitStatusForDate(habit, currentDayKey, targetStatus);
       if (result.blocked) {
         wasBlocked = true;
         return habit;
@@ -978,44 +1076,107 @@
       return;
     }
 
-    saveState(true);
+    saveLocalCache(true);
     renderProgressAndEvening();
     renderHistoryDots();
     renderHabits();
   }
 
-  function handleUpdateFallback(id, rawFallback) {
+  function handleFullToggle(id) {
+    applyLogStatus(id, "full");
+  }
+
+  function handleMiniToggle(id) {
+    applyLogStatus(id, "mini");
+  }
+
+  async function handleUpdateFallback(id, rawFallback) {
+    const cleanFallback = rawFallback.trim();
+
+    if (useBackend) {
+      try {
+        const { habit } = await apiRequest(
+          `/api/habits/${encodeURIComponent(id)}`,
+          {
+            method: "PATCH",
+            body: JSON.stringify({ fallback: cleanFallback }),
+          }
+        );
+        state.habits = state.habits.map((h) =>
+          h.id === id ? normalizeHabitRecord(habit, currentDayKey) : h
+        );
+        editingFallbackId = null;
+        saveLocalCache(true);
+        renderHabits();
+        return;
+      } catch (err) {
+        showToast(err.message || "Could not update fallback.", false);
+        return;
+      }
+    }
+
     state.habits = state.habits.map((habit) =>
-      habit.id === id
-        ? { ...habit, fallback: rawFallback.trim() }
-        : habit
+      habit.id === id ? { ...habit, fallback: cleanFallback } : habit
     );
     editingFallbackId = null;
-    saveState(true);
+    saveLocalCache(true);
     renderHabits();
   }
 
-  function handleRemoveHabit(id) {
+  async function handleRemoveHabit(id) {
     const index = state.habits.findIndex((h) => h.id === id);
     if (index === -1) return;
 
-    const [removed] = state.habits.splice(index, 1);
+    const removed = state.habits[index];
+
+    if (useBackend) {
+      try {
+        await apiRequest(`/api/habits/${encodeURIComponent(id)}`, {
+          method: "DELETE",
+        });
+      } catch (err) {
+        showToast(err.message || "Could not remove habit.", false);
+        return;
+      }
+    }
+
+    state.habits.splice(index, 1);
     if (editingFallbackId === id) editingFallbackId = null;
     lastDeleted = { habit: removed, index };
-    saveState(true);
+    saveLocalCache(true);
     renderAll();
     showToast(`Removed "${removed.name}"`, true);
   }
 
-  function handleUndoDelete() {
+  async function handleUndoDelete() {
     if (!lastDeleted) return;
     const { habit, index } = lastDeleted;
-    const insertAt = Math.min(index, state.habits.length);
-    state.habits.splice(insertAt, 0, habit);
+
+    if (useBackend) {
+      try {
+        const { habit: restored } = await apiRequest("/api/habits/restore", {
+          method: "POST",
+          body: JSON.stringify({ habit }),
+        });
+        const insertAt = Math.min(index, state.habits.length);
+        state.habits.splice(
+          insertAt,
+          0,
+          normalizeHabitRecord(restored, currentDayKey)
+        );
+      } catch (err) {
+        showToast(err.message || "Could not restore habit.", false);
+        return;
+      }
+    } else {
+      const insertAt = Math.min(index, state.habits.length);
+      state.habits.splice(insertAt, 0, habit);
+    }
+
     lastDeleted = null;
     toastEl.hidden = true;
     clearTimeout(toastTimer);
-    saveState(true);
+    saveLocalCache(true);
     renderAll();
   }
 
@@ -1025,7 +1186,7 @@
     const latestDayKey = getLocalDateKey();
     if (latestDayKey !== currentDayKey) {
       currentDayKey = latestDayKey;
-      saveState(false);
+      saveLocalCache(false);
       renderAll();
       showToast("New day started—yesterday's checkmarks cleared!", false);
       return true;
@@ -1043,9 +1204,10 @@
 
   // --- Event Listeners ---
 
-  addFormEl.addEventListener("submit", (event) => {
+  addFormEl.addEventListener("submit", async (event) => {
     event.preventDefault();
-    if (addHabit(habitInputEl.value, fallbackInputEl.value)) {
+    const ok = await addHabit(habitInputEl.value, fallbackInputEl.value);
+    if (ok) {
       habitInputEl.value = "";
       fallbackInputEl.value = "";
       habitInputEl.focus();
@@ -1068,6 +1230,7 @@
 
   setInterval(tickClock, 30 * 1000);
 
-  // Initial render
+  // Initial render (fast local cache) + connect to SQLite backend
   renderAll();
+  initBackendSync();
 })();
