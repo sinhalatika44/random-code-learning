@@ -335,6 +335,7 @@
   // --- Browser State, Local Cache & Backend API Client ---
 
   let currentDayKey = getLocalDateKey();
+  let selectedDayKey = currentDayKey;
   let useBackend = false;
   let hasLocalCache = false;
   let state = loadLocalCache(currentDayKey);
@@ -503,6 +504,9 @@
   const progressFillMiniEl = document.getElementById("progress-fill-mini");
   const progressCaptionEl = document.getElementById("progress-caption");
   const historyDotsEl = document.getElementById("history-dots");
+  const pastDayBannerEl = document.getElementById("past-day-banner");
+  const pastDayTextEl = document.getElementById("past-day-text");
+  const backTodayBtnEl = document.getElementById("back-today-btn");
 
   const addFormEl = document.getElementById("add-form");
   const habitInputEl = document.getElementById("habit-input");
@@ -632,15 +636,34 @@
 
   // --- Rendering ---
 
+  function isViewingToday() {
+    return selectedDayKey === currentDayKey;
+  }
+
   function renderHeader() {
     const now = new Date();
-    greetingEl.textContent = getGreeting(now);
-    todayDateEl.textContent = formatDisplayDate(now);
+    if (isViewingToday()) {
+      greetingEl.textContent = getGreeting(now);
+      todayDateEl.textContent = formatDisplayDate(now);
+      pastDayBannerEl.hidden = true;
+    } else {
+      const selectedDate = dateKeyToDate(selectedDayKey);
+      const formatted = formatDisplayDate(selectedDate);
+      greetingEl.textContent = "Past Day History";
+      todayDateEl.textContent = formatted;
+      pastDayTextEl.textContent = `Viewing ${formatted} · tap any habit to edit`;
+      pastDayBannerEl.hidden = false;
+    }
   }
 
   function renderProgressAndEvening() {
     const now = new Date();
-    const progress = computeDailyProgress(state.habits, currentDayKey);
+    const viewingToday = isViewingToday();
+    const activeDayKey = selectedDayKey;
+    const progress = computeDailyProgress(state.habits, activeDayKey);
+    const todayProgress = viewingToday
+      ? progress
+      : computeDailyProgress(state.habits, currentDayKey);
     const evening = getEveningCountdown(now);
     const atRiskCount = state.habits.filter((h) =>
       isStreakAtRisk(h, currentDayKey)
@@ -664,6 +687,18 @@
 
     if (progress.total === 0) {
       progressCaptionEl.textContent = "Add a few small habits to start your day.";
+    } else if (!viewingToday) {
+      if (progress.allFull) {
+        progressCaptionEl.textContent = "Perfect day! Every habit was completed in full.";
+      } else if (isSavedOnly) {
+        progressCaptionEl.textContent = `Day saved (${progress.fullCount} full, ${progress.miniCount} mini).`;
+      } else if (progress.closedCount === 0) {
+        progressCaptionEl.textContent = "No habits were checked off on this day.";
+      } else {
+        progressCaptionEl.textContent = `${progress.fullCount} full${
+          progress.miniCount > 0 ? `, ${progress.miniCount} mini` : ""
+        } · ${progress.pendingCount} missed on this day.`;
+      }
     } else if (progress.allFull) {
       progressCaptionEl.textContent = "Perfect day! All habits completed in full.";
     } else if (isSavedOnly) {
@@ -684,7 +719,7 @@
     progressCaptionEl.classList.toggle("is-complete", progress.allFull);
     progressCaptionEl.classList.toggle("is-saved", isSavedOnly);
 
-    const showEvening = evening.active && progress.pendingCount > 0;
+    const showEvening = viewingToday && evening.active && todayProgress.pendingCount > 0;
     eveningBannerEl.hidden = !showEvening;
     if (showEvening) {
       if (atRiskCount > 0) {
@@ -692,27 +727,29 @@
           atRiskCount === 1 ? "streak" : "streaks"
         } at risk — finish full or tap ⚡ Mini to save`;
       } else {
-        eveningTextEl.textContent = `${progress.pendingCount} ${
-          progress.pendingCount === 1 ? "habit" : "habits"
+        eveningTextEl.textContent = `${todayProgress.pendingCount} ${
+          todayProgress.pendingCount === 1 ? "habit" : "habits"
         } still open tonight — finish or tap ⚡ Mini`;
       }
       eveningTimerEl.textContent = evening.label;
     }
 
+    const todayEveningPending = evening.active && todayProgress.pendingCount > 0;
     if (faviconEl) {
-      faviconEl.href = showEvening ? FAVICON_AMBER : FAVICON_GREEN;
+      faviconEl.href = todayEveningPending ? FAVICON_AMBER : FAVICON_GREEN;
     }
 
-    if (progress.total === 0) {
+    const todaySavedOnly = todayProgress.allClosed && !todayProgress.allFull;
+    if (todayProgress.total === 0) {
       document.title = "Daily Habits";
-    } else if (progress.allFull) {
-      document.title = `✓ ${progress.total}/${progress.total} · Daily Habits`;
-    } else if (isSavedOnly) {
-      document.title = `⚡ ${formatScore(progress.score)}/${progress.total} · Daily Habits`;
-    } else if (showEvening) {
-      document.title = `⏳ ${progress.pendingCount} left · Daily Habits`;
+    } else if (todayProgress.allFull) {
+      document.title = `✓ ${todayProgress.total}/${todayProgress.total} · Daily Habits`;
+    } else if (todaySavedOnly) {
+      document.title = `⚡ ${formatScore(todayProgress.score)}/${todayProgress.total} · Daily Habits`;
+    } else if (todayEveningPending) {
+      document.title = `⏳ ${todayProgress.pendingCount} left · Daily Habits`;
     } else {
-      document.title = `${formatScore(progress.score)}/${progress.total} · Daily Habits`;
+      document.title = `${formatScore(todayProgress.score)}/${todayProgress.total} · Daily Habits`;
     }
   }
 
@@ -721,11 +758,19 @@
     historyDotsEl.innerHTML = "";
 
     days.forEach((day) => {
-      const col = document.createElement("div");
-      col.className = `history-day${day.isToday ? " is-today" : ""}`;
+      const isSelected = day.dateKey === selectedDayKey;
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = `history-day${day.isToday ? " is-today" : ""}${
+        isSelected ? " is-selected" : ""
+      }`;
+      btn.dataset.date = day.dateKey;
+      btn.setAttribute("aria-pressed", String(isSelected));
 
       const dot = document.createElement("span");
-      dot.className = `history-dot is-${day.state}${day.isToday ? " is-today" : ""}`;
+      dot.className = `history-dot is-${day.state}${day.isToday ? " is-today" : ""}${
+        isSelected ? " is-selected" : ""
+      }`;
 
       if (day.state === "perfect") {
         dot.appendChild(createCheckSvg(10));
@@ -742,15 +787,22 @@
           ? `Partial (${day.fullCount} full, ${day.miniCount} mini · ${day.pct}%)`
           : "No habits logged";
 
-      dot.title = `${day.fullLabel}: ${statusText}`;
-      dot.setAttribute("aria-label", `${day.fullLabel}: ${statusText}`);
+      btn.title = `${day.fullLabel}: ${statusText} (Click to view)`;
+      btn.setAttribute("aria-label", `${day.fullLabel}: ${statusText}`);
+      btn.addEventListener("click", () => {
+        selectedDayKey = day.dateKey;
+        renderHeader();
+        renderProgressAndEvening();
+        renderHistoryDots();
+        renderHabits();
+      });
 
       const letter = document.createElement("span");
       letter.className = "history-day-letter";
       letter.textContent = day.letter;
 
-      col.append(dot, letter);
-      historyDotsEl.appendChild(col);
+      btn.append(dot, letter);
+      historyDotsEl.appendChild(btn);
     });
   }
 
@@ -759,17 +811,19 @@
     const hasHabits = state.habits.length > 0;
     emptyStateEl.hidden = hasHabits;
 
-    const eveningActive = getEveningCountdown(new Date()).active;
+    const viewingToday = isViewingToday();
+    const activeDayKey = selectedDayKey;
+    const eveningActive = viewingToday && getEveningCountdown(new Date()).active;
     let highestStreak = 0;
 
     state.habits.forEach((habit) => {
-      const status = getHabitStatus(habit, currentDayKey);
+      const status = getHabitStatus(habit, activeDayKey);
       const isFull = status === "full";
       const isMini = status === "mini";
       const streak = computeStreak(habit.history, currentDayKey);
       const atRisk = eveningActive && isStreakAtRisk(habit, currentDayKey);
-      const miniAllowed = canUseMiniToday(habit, currentDayKey);
-      const minisBefore = getConsecutiveMinisBefore(habit.history, currentDayKey);
+      const miniAllowed = canUseMiniToday(habit, activeDayKey);
+      const minisBefore = getConsecutiveMinisBefore(habit.history, activeDayKey);
 
       if (streak > highestStreak) highestStreak = streak;
 
@@ -1033,11 +1087,12 @@
 
   async function applyLogStatus(id, targetStatus) {
     checkForNewDay();
+    const targetDayKey = selectedDayKey;
 
     if (useBackend) {
       try {
         const { habit } = await apiRequest(
-          `/api/habits/${encodeURIComponent(id)}/logs/${currentDayKey}`,
+          `/api/habits/${encodeURIComponent(id)}/logs/${targetDayKey}`,
           {
             method: "PUT",
             body: JSON.stringify({ status: targetStatus }),
@@ -1060,7 +1115,7 @@
     let wasBlocked = false;
     state.habits = state.habits.map((habit) => {
       if (habit.id !== id) return habit;
-      const result = setHabitStatusForDate(habit, currentDayKey, targetStatus);
+      const result = setHabitStatusForDate(habit, targetDayKey, targetStatus);
       if (result.blocked) {
         wasBlocked = true;
         return habit;
@@ -1185,7 +1240,11 @@
   function checkForNewDay() {
     const latestDayKey = getLocalDateKey();
     if (latestDayKey !== currentDayKey) {
+      const wasOnToday = selectedDayKey === currentDayKey;
       currentDayKey = latestDayKey;
+      if (wasOnToday) {
+        selectedDayKey = latestDayKey;
+      }
       saveLocalCache(false);
       renderAll();
       showToast("New day started—yesterday's checkmarks cleared!", false);
@@ -1221,6 +1280,14 @@
   });
 
   toastUndoEl.addEventListener("click", handleUndoDelete);
+
+  backTodayBtnEl.addEventListener("click", () => {
+    selectedDayKey = currentDayKey;
+    renderHeader();
+    renderProgressAndEvening();
+    renderHistoryDots();
+    renderHabits();
+  });
 
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible") {

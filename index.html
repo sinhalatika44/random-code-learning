@@ -48,10 +48,16 @@
           </p>
         </div>
 
-        <!-- 7-Day History Dots -->
+        <!-- 7-Day History Dots (Clickable!) -->
         <div class="history-strip" aria-label="Last 7 days summary">
           <span class="history-label">Last 7 days</span>
           <div class="history-dots" id="history-dots"></div>
+        </div>
+
+        <!-- Past-Day Viewing Banner (shown when a past day dot is clicked) -->
+        <div class="past-day-banner" id="past-day-banner" hidden>
+          <span class="past-day-text" id="past-day-text">Viewing past day</span>
+          <button type="button" class="back-today-btn" id="back-today-btn">Back to Today</button>
         </div>
       </header>
 
