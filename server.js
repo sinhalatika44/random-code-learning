@@ -290,6 +290,75 @@ function createAppServer(store, staticDir = __dirname) {
         }
       }
 
+      // --- Protected User-Scoped To-Do Routes ---
+
+      if (pathname.startsWith("/api/todos")) {
+        const currentUser = store.getUserBySessionToken(sessionToken);
+        if (!currentUser) {
+          return sendJson(res, 401, {
+            error: "Please sign in with your phone number and PIN first.",
+          });
+        }
+
+        const userId = currentUser.id;
+
+        if (pathname === "/api/todos" && method === "GET") {
+          return sendJson(res, 200, {
+            todos: store.listTodos(userId),
+          });
+        }
+
+        if (pathname === "/api/todos" && method === "POST") {
+          const body = await readJsonBody(req);
+          const result = store.createTodo(userId, {
+            title: body.title,
+            priority: Boolean(body.priority),
+            dueDate: body.dueDate || "",
+            createdAt: body.createdAt,
+          });
+          if (result.error) {
+            return sendJson(res, result.statusCode, { error: result.error });
+          }
+          return sendJson(res, 201, { todo: result.todo });
+        }
+
+        if (pathname === "/api/todos/restore" && method === "POST") {
+          const body = await readJsonBody(req);
+          const result = store.restoreTodo(userId, body.todo);
+          if (result.error) {
+            return sendJson(res, result.statusCode, { error: result.error });
+          }
+          return sendJson(res, 201, { todo: result.todo });
+        }
+
+        if (pathname === "/api/todos/completed" && method === "DELETE") {
+          const result = store.clearCompletedTodos(userId);
+          return sendJson(res, 200, { cleared: result.cleared });
+        }
+
+        const todoMatch = pathname.match(/^\/api\/todos\/([^/]+)$/);
+        if (todoMatch) {
+          const todoId = decodeURIComponent(todoMatch[1]);
+
+          if (method === "PATCH") {
+            const body = await readJsonBody(req);
+            const result = store.updateTodo(userId, todoId, body);
+            if (result.error) {
+              return sendJson(res, result.statusCode, { error: result.error });
+            }
+            return sendJson(res, 200, { todo: result.todo });
+          }
+
+          if (method === "DELETE") {
+            const result = store.deleteTodo(userId, todoId);
+            if (result.error) {
+              return sendJson(res, result.statusCode, { error: result.error });
+            }
+            return sendJson(res, 200, { deleted: result.deleted });
+          }
+        }
+      }
+
       if (pathname.startsWith("/api/")) {
         return sendJson(res, 404, { error: "API route not found." });
       }

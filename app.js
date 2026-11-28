@@ -339,8 +339,12 @@
   let useBackend = false;
   let currentUser = null;
   let authMode = "login"; // "login" | "signup"
-  let state = { lastActiveDate: currentDayKey, habits: [] };
+  let activeTab = "habits"; // "habits" | "todos"
+  let todoFilter = "all"; // "all" | "open" | "done"
+  let newTodoPriority = false;
+  let state = { lastActiveDate: currentDayKey, habits: [], todos: [] };
   let lastDeleted = null;
+  let lastDeletedTodo = null;
   let editingFallbackId = null;
   let toastTimer = null;
   let saveFlashTimer = null;
@@ -382,13 +386,17 @@
             .filter((h) => h && typeof h.name === "string" && h.name.trim())
             .map((h) => normalizeHabitRecord(h, todayKey))
         : [];
-      return { lastActiveDate: todayKey, habits };
+      const todos = Array.isArray(parsed.todos)
+        ? parsed.todos.filter((t) => t && typeof t.title === "string" && t.title.trim())
+        : [];
+      return { lastActiveDate: todayKey, habits, todos };
     } catch {
       return {
         lastActiveDate: todayKey,
         habits: DEFAULT_HABITS.map((item) =>
           createHabit(item.name, todayKey, item.fallback)
         ),
+        todos: [],
       };
     }
   }
@@ -424,7 +432,10 @@
 
     const data = await response.json();
     if (!response.ok) {
-      if (response.status === 401 && url.startsWith("/api/habits")) {
+      if (
+        response.status === 401 &&
+        (url.startsWith("/api/habits") || url.startsWith("/api/todos"))
+      ) {
         showAuthScreen("login", "Session expired. Please sign in again.");
       }
       const err = new Error(data.error || `HTTP ${response.status}`);
@@ -438,6 +449,7 @@
   function showAuthScreen(mode = "login", errorMsg = "") {
     currentUser = null;
     state.habits = [];
+    state.todos = [];
     selectedDayKey = currentDayKey;
     appCardEl.hidden = true;
     authCardEl.hidden = false;
@@ -464,16 +476,21 @@
       profileBarEl.hidden = true;
     }
 
+    setActiveTab(activeTab);
     updateDefaultSaveLabel();
     renderAll();
   }
 
   async function loadAuthenticatedHabits() {
-    const data = await apiRequest("/api/habits");
-    currentUser = data.user || currentUser;
-    state.habits = (data.habits || []).map((h) =>
+    const [habitsData, todosData] = await Promise.all([
+      apiRequest("/api/habits"),
+      apiRequest("/api/todos"),
+    ]);
+    currentUser = habitsData.user || currentUser;
+    state.habits = (habitsData.habits || []).map((h) =>
       normalizeHabitRecord(h, currentDayKey)
     );
+    state.todos = Array.isArray(todosData.todos) ? todosData.todos : [];
     selectedDayKey = currentDayKey;
     showAppScreen();
   }
@@ -523,6 +540,30 @@
   const profilePhoneEl = document.getElementById("profile-phone");
   const logoutBtnEl = document.getElementById("logout-btn");
 
+  const navTabHabitsEl = document.getElementById("nav-tab-habits");
+  const navTabTodosEl = document.getElementById("nav-tab-todos");
+  const todoTabCountEl = document.getElementById("todo-tab-count");
+  const panelHabitsEl = document.getElementById("panel-habits");
+  const panelTodosEl = document.getElementById("panel-todos");
+
+  const todoProgressBadgeEl = document.getElementById("todo-progress-badge");
+  const todoProgressCountEl = document.getElementById("todo-progress-count");
+  const todoProgressPctEl = document.getElementById("todo-progress-pct");
+  const todoProgressTrackEl = document.getElementById("todo-progress-track");
+  const todoProgressFillEl = document.getElementById("todo-progress-fill");
+  const todoProgressCaptionEl = document.getElementById("todo-progress-caption");
+  const todoFormEl = document.getElementById("todo-form");
+  const todoInputEl = document.getElementById("todo-input");
+  const todoPriorityToggleEl = document.getElementById("todo-priority-toggle");
+  const todoDueInputEl = document.getElementById("todo-due-input");
+  const todoFilterEls = Array.from(document.querySelectorAll(".filter-pill"));
+  const todoClearDoneEl = document.getElementById("todo-clear-done");
+  const todoListEl = document.getElementById("todo-list");
+  const todoEmptyStateEl = document.getElementById("todo-empty-state");
+  const todoEmptyTitleEl = document.getElementById("todo-empty-title");
+  const todoEmptySubEl = document.getElementById("todo-empty-sub");
+  const todoSaveIndicatorEl = document.getElementById("todo-save-indicator");
+
   const faviconEl = document.getElementById("favicon");
   const greetingEl = document.getElementById("greeting-text");
   const todayDateEl = document.getElementById("today-date");
@@ -563,14 +604,20 @@
     "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='9' fill='%23f59e0b'/%3E%3Ccircle cx='16' cy='16' r='6.5' fill='none' stroke='%23ffffff' stroke-width='2.8'/%3E%3Cpath d='M16 12.6v3.8l2.5 1.7' fill='none' stroke='%23ffffff' stroke-width='2.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E";
 
   function updateDefaultSaveLabel() {
-    saveIndicatorEl.textContent = useBackend
-      ? "Synced to SQLite"
-      : "Saved in browser";
+    const label = useBackend ? "Synced to SQLite" : "Saved in browser";
+    saveIndicatorEl.textContent = label;
+    if (todoSaveIndicatorEl) {
+      todoSaveIndicatorEl.textContent = label;
+    }
   }
 
   function flashSavedIndicator() {
-    saveIndicatorEl.textContent = useBackend ? "Saved to SQLite ✓" : "Saved";
+    const flashLabel = useBackend ? "Saved to SQLite ✓" : "Saved";
+    saveIndicatorEl.textContent = flashLabel;
     saveIndicatorEl.classList.add("is-flash");
+    if (todoSaveIndicatorEl) {
+      todoSaveIndicatorEl.textContent = flashLabel;
+    }
     clearTimeout(saveFlashTimer);
     saveFlashTimer = setTimeout(() => {
       updateDefaultSaveLabel();
@@ -1065,12 +1112,181 @@
     });
   }
 
+  function formatShortDueDate(dateKey) {
+    if (!dateKey || !/^\d{4}-\d{2}-\d{2}$/.test(dateKey)) return "";
+    if (dateKey === currentDayKey) return "Today";
+    if (dateKey === shiftDateKey(currentDayKey, 1)) return "Tomorrow";
+    if (dateKey < currentDayKey) {
+      const d = dateKeyToDate(dateKey);
+      return `Overdue · ${d.toLocaleDateString(undefined, { month: "short", day: "numeric" })}`;
+    }
+    const d = dateKeyToDate(dateKey);
+    return d.toLocaleDateString(undefined, { month: "short", day: "numeric" });
+  }
+
+  function sortTodos(todos) {
+    return [...todos].sort((a, b) => {
+      if (a.done !== b.done) return a.done ? 1 : -1;
+      if (a.priority !== b.priority) return a.priority ? -1 : 1;
+      return 0;
+    });
+  }
+
+  function setActiveTab(tab) {
+    activeTab = tab === "todos" ? "todos" : "habits";
+    const isTodos = activeTab === "todos";
+    navTabHabitsEl.classList.toggle("is-active", !isTodos);
+    navTabHabitsEl.setAttribute("aria-selected", String(!isTodos));
+    navTabTodosEl.classList.toggle("is-active", isTodos);
+    navTabTodosEl.setAttribute("aria-selected", String(isTodos));
+    panelHabitsEl.hidden = isTodos;
+    panelTodosEl.hidden = !isTodos;
+  }
+
+  function renderTodos() {
+    const todos = Array.isArray(state.todos) ? state.todos : [];
+    const total = todos.length;
+    const doneCount = todos.filter((t) => t.done).length;
+    const openCount = total - doneCount;
+    const pct = total === 0 ? 0 : Math.round((doneCount / total) * 100);
+    const allDone = total > 0 && doneCount === total;
+
+    // Update To-Do tab badge
+    if (openCount > 0) {
+      todoTabCountEl.hidden = false;
+      todoTabCountEl.textContent = String(openCount);
+    } else {
+      todoTabCountEl.hidden = true;
+    }
+
+    // Progress bar
+    todoProgressCountEl.textContent = `${doneCount} / ${total}`;
+    todoProgressPctEl.textContent = `${pct}%`;
+    todoProgressBadgeEl.classList.toggle("is-complete", allDone);
+    todoProgressFillEl.style.width = `${pct}%`;
+    todoProgressFillEl.classList.toggle("is-complete", allDone);
+    todoProgressTrackEl.setAttribute("aria-valuenow", String(pct));
+
+    if (total === 0) {
+      todoProgressCaptionEl.textContent = "Add one-off tasks you want to get done.";
+    } else if (allDone) {
+      todoProgressCaptionEl.textContent = "All to-dos finished—nice work!";
+    } else {
+      todoProgressCaptionEl.textContent = `${openCount} ${
+        openCount === 1 ? "task" : "tasks"
+      } remaining.`;
+    }
+    todoProgressCaptionEl.classList.toggle("is-complete", allDone);
+
+    todoClearDoneEl.hidden = doneCount === 0;
+
+    // Filter pills
+    todoFilterEls.forEach((btn) => {
+      btn.classList.toggle("is-active", btn.dataset.filter === todoFilter);
+    });
+
+    const filtered = sortTodos(
+      todos.filter((t) => {
+        if (todoFilter === "open") return !t.done;
+        if (todoFilter === "done") return t.done;
+        return true;
+      })
+    );
+
+    todoListEl.innerHTML = "";
+    const hasItems = filtered.length > 0;
+    todoEmptyStateEl.hidden = hasItems;
+
+    if (!hasItems) {
+      if (total === 0) {
+        todoEmptyTitleEl.textContent = "No to-dos yet";
+        todoEmptySubEl.textContent =
+          "Jot down quick errands, chores, or reminders above—they stay saved until you check them off.";
+      } else if (todoFilter === "open") {
+        todoEmptyTitleEl.textContent = "All caught up!";
+        todoEmptySubEl.textContent = "Every task on your list is checked off.";
+      } else {
+        todoEmptyTitleEl.textContent = "Nothing completed yet";
+        todoEmptySubEl.textContent = "Check off a task to see it listed here.";
+      }
+      return;
+    }
+
+    filtered.forEach((todo) => {
+      const li = document.createElement("li");
+      li.className = `habit-item${todo.done ? " is-done" : ""}${
+        todo.priority ? " is-priority" : ""
+      }`;
+      li.dataset.id = todo.id;
+
+      const mainRow = document.createElement("div");
+      mainRow.className = "habit-main";
+
+      const toggleBtn = document.createElement("button");
+      toggleBtn.type = "button";
+      toggleBtn.className = "habit-toggle";
+      toggleBtn.setAttribute("role", "checkbox");
+      toggleBtn.setAttribute("aria-checked", String(Boolean(todo.done)));
+
+      const checkCircle = document.createElement("span");
+      checkCircle.className = "check-circle";
+      checkCircle.appendChild(createCheckSvg(12));
+
+      const titleSpan = document.createElement("span");
+      titleSpan.className = "habit-name";
+      titleSpan.textContent = todo.title;
+
+      toggleBtn.append(checkCircle, titleSpan);
+      toggleBtn.addEventListener("click", () => handleToggleTodo(todo.id));
+
+      const meta = document.createElement("div");
+      meta.className = "todo-item-meta";
+
+      if (todo.dueDate) {
+        const duePill = document.createElement("span");
+        const isOverdue = !todo.done && todo.dueDate < currentDayKey;
+        const isDueToday = !todo.done && todo.dueDate === currentDayKey;
+        duePill.className = `due-pill${isOverdue ? " is-overdue" : ""}${
+          isDueToday ? " is-today" : ""
+        }`;
+        duePill.textContent = formatShortDueDate(todo.dueDate);
+        meta.appendChild(duePill);
+      }
+
+      const starBtn = document.createElement("button");
+      starBtn.type = "button";
+      starBtn.className = `star-btn${todo.priority ? " is-starred" : ""}`;
+      starBtn.setAttribute(
+        "aria-label",
+        todo.priority ? "Remove important star" : "Mark as important"
+      );
+      starBtn.title = todo.priority ? "Important (click to unstar)" : "Mark important";
+      starBtn.textContent = "★";
+      starBtn.addEventListener("click", () => handleToggleTodoPriority(todo.id));
+      meta.appendChild(starBtn);
+
+      const removeBtn = document.createElement("button");
+      removeBtn.type = "button";
+      removeBtn.className = "remove-btn";
+      removeBtn.setAttribute("aria-label", `Remove "${todo.title}"`);
+      removeBtn.title = "Remove to-do";
+      removeBtn.appendChild(createRemoveSvg());
+      removeBtn.addEventListener("click", () => handleRemoveTodo(todo.id));
+      meta.appendChild(removeBtn);
+
+      mainRow.append(toggleBtn, meta);
+      li.appendChild(mainRow);
+      todoListEl.appendChild(li);
+    });
+  }
+
   function renderAll() {
     renderHeader();
     renderProgressAndEvening();
     renderHistoryDots();
     renderHabits();
     renderIdeas();
+    renderTodos();
   }
 
   // --- Actions (Talk to Backend SQLite API when active, fallback to localStorage) ---
@@ -1230,13 +1446,180 @@
 
     state.habits.splice(index, 1);
     if (editingFallbackId === id) editingFallbackId = null;
+    lastDeletedTodo = null;
     lastDeleted = { habit: removed, index };
     saveLocalCache(true);
     renderAll();
     showToast(`Removed "${removed.name}"`, true);
   }
 
+  // --- To-Do Actions ---
+
+  async function addTodo(rawTitle, priority = false, dueDate = "") {
+    const title = rawTitle.trim();
+    if (!title) return false;
+
+    if (useBackend) {
+      try {
+        const { todo } = await apiRequest("/api/todos", {
+          method: "POST",
+          body: JSON.stringify({
+            title,
+            priority: Boolean(priority),
+            dueDate: dueDate || "",
+            createdAt: currentDayKey,
+          }),
+        });
+        state.todos.unshift(todo);
+        saveLocalCache(true);
+        renderTodos();
+        return true;
+      } catch (err) {
+        showToast(err.message || "Could not add to-do.", false);
+        return false;
+      }
+    }
+
+    const id =
+      typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+        ? crypto.randomUUID()
+        : `todo-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    state.todos.unshift({
+      id,
+      title,
+      done: false,
+      priority: Boolean(priority),
+      dueDate: dueDate || "",
+      createdAt: currentDayKey,
+    });
+    saveLocalCache(true);
+    renderTodos();
+    return true;
+  }
+
+  async function handleToggleTodo(id) {
+    const existing = state.todos.find((t) => t.id === id);
+    if (!existing) return;
+    const nextDone = !existing.done;
+
+    if (useBackend) {
+      try {
+        const { todo } = await apiRequest(`/api/todos/${encodeURIComponent(id)}`, {
+          method: "PATCH",
+          body: JSON.stringify({ done: nextDone }),
+        });
+        state.todos = state.todos.map((t) => (t.id === id ? todo : t));
+        saveLocalCache(true);
+        renderTodos();
+        return;
+      } catch (err) {
+        showToast(err.message || "Could not update to-do.", false);
+        return;
+      }
+    }
+
+    state.todos = state.todos.map((t) =>
+      t.id === id ? { ...t, done: nextDone } : t
+    );
+    saveLocalCache(true);
+    renderTodos();
+  }
+
+  async function handleToggleTodoPriority(id) {
+    const existing = state.todos.find((t) => t.id === id);
+    if (!existing) return;
+    const nextPriority = !existing.priority;
+
+    if (useBackend) {
+      try {
+        const { todo } = await apiRequest(`/api/todos/${encodeURIComponent(id)}`, {
+          method: "PATCH",
+          body: JSON.stringify({ priority: nextPriority }),
+        });
+        state.todos = state.todos.map((t) => (t.id === id ? todo : t));
+        saveLocalCache(true);
+        renderTodos();
+        return;
+      } catch (err) {
+        showToast(err.message || "Could not update to-do.", false);
+        return;
+      }
+    }
+
+    state.todos = state.todos.map((t) =>
+      t.id === id ? { ...t, priority: nextPriority } : t
+    );
+    saveLocalCache(true);
+    renderTodos();
+  }
+
+  async function handleRemoveTodo(id) {
+    const index = state.todos.findIndex((t) => t.id === id);
+    if (index === -1) return;
+    const removed = state.todos[index];
+
+    if (useBackend) {
+      try {
+        await apiRequest(`/api/todos/${encodeURIComponent(id)}`, {
+          method: "DELETE",
+        });
+      } catch (err) {
+        showToast(err.message || "Could not remove to-do.", false);
+        return;
+      }
+    }
+
+    state.todos.splice(index, 1);
+    lastDeleted = null;
+    lastDeletedTodo = { todo: removed, index };
+    saveLocalCache(true);
+    renderTodos();
+    showToast(`Removed "${removed.title}"`, true);
+  }
+
+  async function handleClearDoneTodos() {
+    if (useBackend) {
+      try {
+        await apiRequest("/api/todos/completed", { method: "DELETE" });
+      } catch (err) {
+        showToast(err.message || "Could not clear completed to-dos.", false);
+        return;
+      }
+    }
+
+    state.todos = state.todos.filter((t) => !t.done);
+    saveLocalCache(true);
+    renderTodos();
+    showToast("Cleared completed to-dos.", false);
+  }
+
   async function handleUndoDelete() {
+    if (lastDeletedTodo) {
+      const { todo, index } = lastDeletedTodo;
+      if (useBackend) {
+        try {
+          const { todo: restored } = await apiRequest("/api/todos/restore", {
+            method: "POST",
+            body: JSON.stringify({ todo }),
+          });
+          const insertAt = Math.min(index, state.todos.length);
+          state.todos.splice(insertAt, 0, restored);
+        } catch (err) {
+          showToast(err.message || "Could not restore to-do.", false);
+          return;
+        }
+      } else {
+        const insertAt = Math.min(index, state.todos.length);
+        state.todos.splice(insertAt, 0, todo);
+      }
+      lastDeletedTodo = null;
+      toastEl.hidden = true;
+      clearTimeout(toastTimer);
+      saveLocalCache(true);
+      renderTodos();
+      return;
+    }
+
     if (!lastDeleted) return;
     const { habit, index } = lastDeleted;
 
@@ -1388,6 +1771,41 @@
     authPinInputEl.value = authPinInputEl.value.replace(/\D/g, "").slice(0, 4);
   });
   logoutBtnEl.addEventListener("click", handleLogout);
+
+  navTabHabitsEl.addEventListener("click", () => setActiveTab("habits"));
+  navTabTodosEl.addEventListener("click", () => setActiveTab("todos"));
+
+  todoPriorityToggleEl.addEventListener("click", () => {
+    newTodoPriority = !newTodoPriority;
+    todoPriorityToggleEl.classList.toggle("is-active", newTodoPriority);
+    todoPriorityToggleEl.setAttribute("aria-pressed", String(newTodoPriority));
+  });
+
+  todoFormEl.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const ok = await addTodo(
+      todoInputEl.value,
+      newTodoPriority,
+      todoDueInputEl.value
+    );
+    if (ok) {
+      todoInputEl.value = "";
+      todoDueInputEl.value = "";
+      newTodoPriority = false;
+      todoPriorityToggleEl.classList.remove("is-active");
+      todoPriorityToggleEl.setAttribute("aria-pressed", "false");
+      todoInputEl.focus();
+    }
+  });
+
+  todoFilterEls.forEach((btn) => {
+    btn.addEventListener("click", () => {
+      todoFilter = btn.dataset.filter || "all";
+      renderTodos();
+    });
+  });
+
+  todoClearDoneEl.addEventListener("click", handleClearDoneTodos);
 
   addFormEl.addEventListener("submit", async (event) => {
     event.preventDefault();

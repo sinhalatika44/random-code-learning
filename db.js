@@ -127,6 +127,18 @@ function createDatabase(dbPath = path.join(__dirname, "data", "habits.db")) {
       FOREIGN KEY (habit_id) REFERENCES habits(id) ON DELETE CASCADE
     );
 
+    CREATE TABLE IF NOT EXISTS todos (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      title TEXT NOT NULL,
+      done INTEGER NOT NULL DEFAULT 0,
+      priority INTEGER NOT NULL DEFAULT 0,
+      due_date TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL,
+      position INTEGER NOT NULL DEFAULT 0,
+      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    );
+
     CREATE TABLE IF NOT EXISTS app_meta (
       key TEXT PRIMARY KEY,
       value TEXT NOT NULL
@@ -539,6 +551,166 @@ function createDatabase(dbPath = path.join(__dirname, "data", "habits.db")) {
     }
   }
 
+  // --- User-Scoped To-Do Methods (strictly isolated by userId) ---
+
+  function formatTodoRow(row) {
+    if (!row) return null;
+    return {
+      id: row.id,
+      title: row.title,
+      done: Boolean(row.done),
+      priority: Boolean(row.priority),
+      dueDate: row.due_date || "",
+      createdAt: row.created_at,
+    };
+  }
+
+  function getNextTodoPosition(userId) {
+    const row = db
+      .prepare(
+        "SELECT COALESCE(MAX(position), -1) + 1 AS nextPos FROM todos WHERE user_id = ?"
+      )
+      .get(userId);
+    return row ? Number(row.nextPos) : 0;
+  }
+
+  function listTodos(userId) {
+    const rows = db
+      .prepare(
+        `SELECT id, title, done, priority, due_date, created_at
+         FROM todos
+         WHERE user_id = ?
+         ORDER BY done ASC, priority DESC, position DESC, created_at DESC`
+      )
+      .all(userId);
+    return rows.map(formatTodoRow);
+  }
+
+  function getTodoById(userId, id) {
+    const row = db
+      .prepare(
+        "SELECT id, title, done, priority, due_date, created_at FROM todos WHERE id = ? AND user_id = ?"
+      )
+      .get(id, userId);
+    return formatTodoRow(row);
+  }
+
+  function createTodo(
+    userId,
+    { id, title, priority = false, dueDate = "", createdAt = getLocalDateKey() }
+  ) {
+    const cleanTitle = typeof title === "string" ? title.trim() : "";
+    if (!cleanTitle) {
+      return { error: "To-do text is required.", statusCode: 400 };
+    }
+    if (cleanTitle.length > 120) {
+      return { error: "To-do must be 120 characters or fewer.", statusCode: 400 };
+    }
+
+    const safeDueDate = isValidDateKey(dueDate) ? dueDate : "";
+    const safeCreatedAt = isValidDateKey(createdAt) ? createdAt : getLocalDateKey();
+    const todoId = typeof id === "string" && id.trim() ? id.trim() : crypto.randomUUID();
+
+    db.prepare(
+      "INSERT INTO todos (id, user_id, title, done, priority, due_date, created_at, position) VALUES (?, ?, ?, 0, ?, ?, ?, ?)"
+    ).run(
+      todoId,
+      userId,
+      cleanTitle,
+      priority ? 1 : 0,
+      safeDueDate,
+      safeCreatedAt,
+      getNextTodoPosition(userId)
+    );
+
+    return { todo: getTodoById(userId, todoId), statusCode: 201 };
+  }
+
+  function updateTodo(userId, id, updates = {}) {
+    const existing = getTodoById(userId, id);
+    if (!existing) {
+      return { error: "To-do not found.", statusCode: 404 };
+    }
+
+    const nextTitle =
+      typeof updates.title === "string" && updates.title.trim()
+        ? updates.title.trim().slice(0, 120)
+        : existing.title;
+    const nextDone =
+      typeof updates.done === "boolean" ? updates.done : existing.done;
+    const nextPriority =
+      typeof updates.priority === "boolean" ? updates.priority : existing.priority;
+    const nextDueDate =
+      updates.dueDate === ""
+        ? ""
+        : isValidDateKey(updates.dueDate)
+        ? updates.dueDate
+        : existing.dueDate;
+
+    db.prepare(
+      "UPDATE todos SET title = ?, done = ?, priority = ?, due_date = ? WHERE id = ? AND user_id = ?"
+    ).run(
+      nextTitle,
+      nextDone ? 1 : 0,
+      nextPriority ? 1 : 0,
+      nextDueDate,
+      id,
+      userId
+    );
+
+    return { todo: getTodoById(userId, id), statusCode: 200 };
+  }
+
+  function deleteTodo(userId, id) {
+    const existing = getTodoById(userId, id);
+    if (!existing) {
+      return { error: "To-do not found.", statusCode: 404 };
+    }
+    db.prepare("DELETE FROM todos WHERE id = ? AND user_id = ?").run(id, userId);
+    return { deleted: existing, statusCode: 200 };
+  }
+
+  function clearCompletedTodos(userId) {
+    const result = db
+      .prepare("DELETE FROM todos WHERE user_id = ? AND done = 1")
+      .run(userId);
+    return { cleared: Number(result.changes || 0), statusCode: 200 };
+  }
+
+  function restoreTodo(userId, todoPayload) {
+    if (!todoPayload || typeof todoPayload.title !== "string" || !todoPayload.title.trim()) {
+      return { error: "Invalid to-do payload.", statusCode: 400 };
+    }
+
+    const todoId =
+      typeof todoPayload.id === "string" && todoPayload.id.trim()
+        ? todoPayload.id.trim()
+        : crypto.randomUUID();
+    const ownerRow = db
+      .prepare("SELECT user_id FROM todos WHERE id = ?")
+      .get(todoId);
+    const safeId = ownerRow && ownerRow.user_id !== userId ? crypto.randomUUID() : todoId;
+    const safeDueDate = isValidDateKey(todoPayload.dueDate) ? todoPayload.dueDate : "";
+    const safeCreatedAt = isValidDateKey(todoPayload.createdAt)
+      ? todoPayload.createdAt
+      : getLocalDateKey();
+
+    db.prepare(
+      "INSERT OR REPLACE INTO todos (id, user_id, title, done, priority, due_date, created_at, position) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+    ).run(
+      safeId,
+      userId,
+      todoPayload.title.trim().slice(0, 120),
+      todoPayload.done ? 1 : 0,
+      todoPayload.priority ? 1 : 0,
+      safeDueDate,
+      safeCreatedAt,
+      getNextTodoPosition(userId)
+    );
+
+    return { todo: getTodoById(userId, safeId), statusCode: 201 };
+  }
+
   function close() {
     db.close();
   }
@@ -556,6 +728,13 @@ function createDatabase(dbPath = path.join(__dirname, "data", "habits.db")) {
     setHabitLog,
     deleteHabit,
     restoreHabit,
+    listTodos,
+    getTodoById,
+    createTodo,
+    updateTodo,
+    deleteTodo,
+    clearCompletedTodos,
+    restoreTodo,
     close,
   };
 }

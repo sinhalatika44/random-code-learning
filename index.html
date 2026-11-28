@@ -110,6 +110,33 @@
         <button type="button" class="logout-btn" id="logout-btn">Log out</button>
       </div>
 
+      <!-- Main App Tabs: Habits vs To-Do List -->
+      <div class="app-tabs" role="tablist" aria-label="Switch between Habits and To-Do list">
+        <button
+          type="button"
+          class="app-tab is-active"
+          id="nav-tab-habits"
+          role="tab"
+          aria-selected="true"
+          aria-controls="panel-habits"
+        >
+          <span>Habits</span>
+        </button>
+        <button
+          type="button"
+          class="app-tab"
+          id="nav-tab-todos"
+          role="tab"
+          aria-selected="false"
+          aria-controls="panel-todos"
+        >
+          <span>To-Do</span>
+          <span class="tab-count" id="todo-tab-count" hidden>0</span>
+        </button>
+      </div>
+
+      <!-- HABITS TAB PANEL -->
+      <div class="tab-panel" id="panel-habits" role="tabpanel" aria-labelledby="nav-tab-habits">
       <!-- Card Header: Date, Progress Bar, Evening Countdown & 7-Day Strip -->
       <header class="card-header">
         <div class="header-top">
@@ -240,6 +267,113 @@
         <span class="footer-note" id="reset-note">Mini = 50% credit · max 2 in a row</span>
         <span class="footer-best" id="best-streak" hidden></span>
       </footer>
+      </div><!-- /#panel-habits -->
+
+      <!-- TO-DO LIST TAB PANEL -->
+      <div class="tab-panel" id="panel-todos" role="tabpanel" aria-labelledby="nav-tab-todos" hidden>
+        <header class="card-header">
+          <div class="header-top">
+            <div class="date-block">
+              <p class="eyebrow">One-off Tasks</p>
+              <h2 class="today-date">To-Do List</h2>
+            </div>
+            <div class="progress-badge" id="todo-progress-badge" aria-live="polite">
+              <span class="progress-count" id="todo-progress-count">0 / 0</span>
+              <span class="progress-pct" id="todo-progress-pct">0%</span>
+            </div>
+          </div>
+
+          <div class="progress-section">
+            <div
+              class="progress-track"
+              role="progressbar"
+              aria-label="To-do completion"
+              aria-valuemin="0"
+              aria-valuemax="100"
+              aria-valuenow="0"
+              id="todo-progress-track"
+            >
+              <div class="progress-fill-full" id="todo-progress-fill"></div>
+            </div>
+            <p class="progress-caption" id="todo-progress-caption">
+              Add one-off tasks you want to get done.
+            </p>
+          </div>
+        </header>
+
+        <!-- Quick-add To-Do Form -->
+        <form class="add-form" id="todo-form" autocomplete="off">
+          <div class="add-main-row">
+            <label class="sr-only" for="todo-input">Add a new to-do task</label>
+            <input
+              id="todo-input"
+              class="habit-input"
+              type="text"
+              maxlength="120"
+              placeholder="Add a to-do (e.g., Pay electricity bill)…"
+            />
+            <button class="add-btn" type="submit" aria-label="Add to-do">
+              <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <path d="M8 3.25v9.5M3.25 8h9.5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+              </svg>
+              <span>Add</span>
+            </button>
+          </div>
+          <div class="todo-options-row">
+            <button
+              type="button"
+              class="priority-toggle"
+              id="todo-priority-toggle"
+              aria-pressed="false"
+            >
+              <span aria-hidden="true">★</span>
+              <span>Important</span>
+            </button>
+            <label class="todo-due-label" for="todo-due-input">
+              <span>Due:</span>
+              <input
+                id="todo-due-input"
+                class="todo-due-input"
+                type="date"
+                aria-label="Optional due date"
+              />
+            </label>
+          </div>
+        </form>
+
+        <!-- Filter & Clear Bar -->
+        <div class="todo-toolbar">
+          <div class="todo-filters" role="group" aria-label="Filter to-dos">
+            <button type="button" class="filter-pill is-active" data-filter="all">All</button>
+            <button type="button" class="filter-pill" data-filter="open">Open</button>
+            <button type="button" class="filter-pill" data-filter="done">Done</button>
+          </div>
+          <button type="button" class="clear-done-btn" id="todo-clear-done" hidden>
+            Clear done
+          </button>
+        </div>
+
+        <!-- To-Do Checklist -->
+        <div class="checklist-wrap">
+          <ul class="habit-list" id="todo-list" aria-label="Your to-do tasks"></ul>
+
+          <div class="empty-state" id="todo-empty-state" hidden>
+            <div class="empty-icon" aria-hidden="true">
+              <svg width="26" height="26" viewBox="0 0 24 24" fill="none">
+                <rect x="4.5" y="4.5" width="15" height="15" rx="4" stroke="currentColor" stroke-width="1.75"/>
+                <path d="M8.5 12.25 10.9 14.6l4.6-4.9" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
+              </svg>
+            </div>
+            <p class="empty-title" id="todo-empty-title">No to-dos yet</p>
+            <p class="empty-sub" id="todo-empty-sub">Jot down quick errands, chores, or reminders above—they stay saved until you check them off.</p>
+          </div>
+        </div>
+
+        <footer class="card-footer">
+          <span class="footer-note">Tasks stay saved until you finish or delete them</span>
+          <span class="footer-best" id="todo-save-indicator">Synced to SQLite</span>
+        </footer>
+      </div><!-- /#panel-todos -->
     </section>
 
     <!-- Undo / Info Toast -->

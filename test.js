@@ -191,7 +191,58 @@ async function runTests() {
     assert.strictEqual(loginA.data.user.name, "Latika");
     const newCookieA = loginA.cookie;
 
-    // 7. Reopen SQLite file from disk to verify real persistence of users + isolated habits!
+    // 7. To-Do List API + Strict Profile Isolation
+    const todoCreatedA = await req(
+      "/api/todos",
+      {
+        method: "POST",
+        body: JSON.stringify({
+          title: "Pay electricity bill",
+          priority: true,
+          dueDate: "2026-11-30",
+          createdAt: "2026-11-26",
+        }),
+      },
+      newCookieA
+    );
+    assert.strictEqual(todoCreatedA.status, 201);
+    const todoAId = todoCreatedA.data.todo.id;
+    assert.strictEqual(todoCreatedA.data.todo.priority, true);
+    assert.strictEqual(todoCreatedA.data.todo.dueDate, "2026-11-30");
+
+    // User B cannot see, toggle, or delete User A's to-do
+    const todosB = await req("/api/todos", {}, cookieB);
+    assert.strictEqual(todosB.status, 200);
+    assert.strictEqual(todosB.data.todos.length, 0);
+
+    const bTriesTodoA = await req(
+      `/api/todos/${todoAId}`,
+      { method: "PATCH", body: JSON.stringify({ done: true }) },
+      cookieB
+    );
+    assert.strictEqual(bTriesTodoA.status, 404);
+
+    // User A checks off to-do, deletes, and restores it
+    const todoDoneA = await req(
+      `/api/todos/${todoAId}`,
+      { method: "PATCH", body: JSON.stringify({ done: true }) },
+      newCookieA
+    );
+    assert.strictEqual(todoDoneA.status, 200);
+    assert.strictEqual(todoDoneA.data.todo.done, true);
+
+    const todoDelA = await req(`/api/todos/${todoAId}`, { method: "DELETE" }, newCookieA);
+    assert.strictEqual(todoDelA.status, 200);
+
+    const todoRestoreA = await req(
+      "/api/todos/restore",
+      { method: "POST", body: JSON.stringify({ todo: todoDelA.data.deleted }) },
+      newCookieA
+    );
+    assert.strictEqual(todoRestoreA.status, 201);
+    assert.strictEqual(todoRestoreA.data.todo.done, true);
+
+    // 8. Reopen SQLite file from disk to verify real persistence of users + isolated habits & todos!
     await new Promise((resolve) => server.close(resolve));
     store.close();
 
@@ -205,7 +256,12 @@ async function runTests() {
     assert.ok(target);
     assert.strictEqual(target.history["2026-11-26"], "full");
 
-    console.log("All auth, profile isolation, REST API, and SQLite tests passed!");
+    const persistedTodosA = store.listTodos(persistedUserA.id);
+    assert.strictEqual(persistedTodosA.length, 1);
+    assert.strictEqual(persistedTodosA[0].title, "Pay electricity bill");
+    assert.strictEqual(persistedTodosA[0].done, true);
+
+    console.log("All auth, profile isolation, habits, to-dos, and SQLite tests passed!");
   } finally {
     if (server.listening) {
       await new Promise((resolve) => server.close(resolve));
