@@ -337,6 +337,7 @@
   let currentDayKey = getLocalDateKey();
   let selectedDayKey = currentDayKey;
   let useBackend = false;
+  let storageType = "local"; // "postgres" | "sqlite" | "local"
   let currentUser = null;
   let authMode = "login"; // "login" | "signup"
   let activeTab = "habits"; // "habits" | "todos"
@@ -504,10 +505,11 @@
     }
 
     try {
-      const { user } = await apiRequest("/api/auth/me");
+      const meData = await apiRequest("/api/auth/me");
       useBackend = true;
-      if (user) {
-        currentUser = user;
+      storageType = meData.storage || "sqlite";
+      if (meData.user) {
+        currentUser = meData.user;
         await loadAuthenticatedHabits();
       } else {
         showAuthScreen("login");
@@ -515,6 +517,7 @@
     } catch {
       // Static hosting without backend (e.g. GitHub Pages)
       useBackend = false;
+      storageType = "local";
       state = loadLocalFallback(currentDayKey);
       showAppScreen();
     }
@@ -604,7 +607,11 @@
     "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='9' fill='%23f59e0b'/%3E%3Ccircle cx='16' cy='16' r='6.5' fill='none' stroke='%23ffffff' stroke-width='2.8'/%3E%3Cpath d='M16 12.6v3.8l2.5 1.7' fill='none' stroke='%23ffffff' stroke-width='2.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E";
 
   function updateDefaultSaveLabel() {
-    const label = useBackend ? "Synced to SQLite" : "Saved in browser";
+    const label = !useBackend
+      ? "Saved in browser"
+      : storageType === "postgres"
+      ? "Synced to Cloud"
+      : "Synced to SQLite";
     saveIndicatorEl.textContent = label;
     if (todoSaveIndicatorEl) {
       todoSaveIndicatorEl.textContent = label;
@@ -612,7 +619,11 @@
   }
 
   function flashSavedIndicator() {
-    const flashLabel = useBackend ? "Saved to SQLite ✓" : "Saved";
+    const flashLabel = !useBackend
+      ? "Saved"
+      : storageType === "postgres"
+      ? "Saved to Cloud ✓"
+      : "Saved to SQLite ✓";
     saveIndicatorEl.textContent = flashLabel;
     saveIndicatorEl.classList.add("is-flash");
     if (todoSaveIndicatorEl) {

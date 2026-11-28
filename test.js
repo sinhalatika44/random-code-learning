@@ -18,10 +18,10 @@ async function runTests() {
   assert.strictEqual(eve.active, true);
   assert.strictEqual(eve.label, "2h 24m left");
 
-  // --- Part 2: Auth, Multi-User Profile Isolation, REST API & SQLite Persistence ---
+  // --- Part 2: Auth, Multi-User Profile Isolation, REST API & Database Persistence ---
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "habit-tracker-test-"));
   const dbPath = path.join(tmpDir, "test-habits.db");
-  let store = createDatabase(dbPath);
+  let store = await createDatabase({ dbPath, databaseUrl: "" });
   let server = createAppServer(store, __dirname);
 
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -171,6 +171,13 @@ async function runTests() {
     );
     assert.strictEqual(f3.status, 200);
 
+    // Non-existent phone returns 404 (not 401) and does not lock out signup/login
+    const missingUser = await req("/api/auth/login", {
+      method: "POST",
+      body: JSON.stringify({ phone: "7777777777", pin: "1234" }),
+    });
+    assert.strictEqual(missingUser.status, 404);
+
     // 6. Logout, wrong PIN rejection, and login back in
     const logoutA = await req("/api/auth/logout", { method: "POST" }, cookieA);
     assert.strictEqual(logoutA.status, 200);
@@ -244,30 +251,30 @@ async function runTests() {
 
     // 8. Reopen SQLite file from disk to verify real persistence of users + isolated habits & todos!
     await new Promise((resolve) => server.close(resolve));
-    store.close();
+    await store.close();
 
-    store = createDatabase(dbPath);
-    const persistedUserA = store.getUserBySessionToken(
+    store = await createDatabase({ dbPath, databaseUrl: "" });
+    const persistedUserA = await store.getUserBySessionToken(
       decodeURIComponent(newCookieA.replace("habit_session=", ""))
     );
     assert.strictEqual(persistedUserA.name, "Latika");
-    const persistedHabitsA = store.listHabits(persistedUserA.id);
+    const persistedHabitsA = await store.listHabits(persistedUserA.id);
     const target = persistedHabitsA.find((h) => h.id === habitAId);
     assert.ok(target);
     assert.strictEqual(target.history["2026-11-26"], "full");
 
-    const persistedTodosA = store.listTodos(persistedUserA.id);
+    const persistedTodosA = await store.listTodos(persistedUserA.id);
     assert.strictEqual(persistedTodosA.length, 1);
     assert.strictEqual(persistedTodosA[0].title, "Pay electricity bill");
     assert.strictEqual(persistedTodosA[0].done, true);
 
-    console.log("All auth, profile isolation, habits, to-dos, and SQLite tests passed!");
+    console.log("All auth, profile isolation, habits, to-dos, and database tests passed!");
   } finally {
     if (server.listening) {
       await new Promise((resolve) => server.close(resolve));
     }
     try {
-      store.close();
+      await store.close();
     } catch {
       // already closed
     }

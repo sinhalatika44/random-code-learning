@@ -1,7 +1,6 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const crypto = require("node:crypto");
-const { DatabaseSync } = require("node:sqlite");
 
 const MAX_CONSECUTIVE_MINIS = 2;
 const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
@@ -77,22 +76,134 @@ function formatPublicUser(row) {
   };
 }
 
+function toPgPlaceholders(sql) {
+  let index = 0;
+  return sql.replace(/\?/g, () => `$${++index}`);
+}
+
 /**
- * Opens (or creates) the SQLite database file and initializes tables:
- * 1. `users`      — user profile (name, phone, hashed 4-digit PIN).
- * 2. `sessions`   — active sign-in sessions (hashed cookie token).
- * 3. `habits`     — each habit belongs to one `user_id`.
- * 4. `habit_logs` — daily 'full' or 'mini' checkoffs per habit.
+ * Creates a SQLite adapter (used locally when DATABASE_URL is not set).
  */
-function createDatabase(dbPath = path.join(__dirname, "data", "habits.db")) {
+function createSqliteAdapter(dbPath) {
+  const { DatabaseSync } = require("node:sqlite");
   if (dbPath !== ":memory:") {
     fs.mkdirSync(path.dirname(dbPath), { recursive: true });
   }
-
   const db = new DatabaseSync(dbPath);
   db.exec("PRAGMA foreign_keys = ON;");
 
-  db.exec(`
+  const adapter = {
+    type: "sqlite",
+    location: dbPath,
+    async queryAll(sql, params = []) {
+      return db.prepare(sql).all(...params);
+    },
+    async queryOne(sql, params = []) {
+      return db.prepare(sql).get(...params) || null;
+    },
+    async execute(sql, params = []) {
+      const info = db.prepare(sql).run(...params);
+      return { changes: Number(info.changes || 0) };
+    },
+    async execRaw(sql) {
+      db.exec(sql);
+    },
+    async transaction(fn) {
+      db.exec("BEGIN");
+      try {
+        const result = await fn(adapter);
+        db.exec("COMMIT");
+        return result;
+      } catch (err) {
+        db.exec("ROLLBACK");
+        throw err;
+      }
+    },
+    async close() {
+      db.close();
+    },
+  };
+
+  return adapter;
+}
+
+/**
+ * Creates a PostgreSQL adapter (used in production on Render when DATABASE_URL is set).
+ */
+function createPostgresAdapter(connectionString) {
+  const { Pool } = require("pg");
+  const isLocal =
+    connectionString.includes("localhost") ||
+    connectionString.includes("127.0.0.1");
+
+  const pool = new Pool({
+    connectionString,
+    ssl: isLocal ? false : { rejectUnauthorized: false },
+  });
+
+  function wrapRunner(runner) {
+    return {
+      type: "postgres",
+      async queryAll(sql, params = []) {
+        const res = await runner.query(toPgPlaceholders(sql), params);
+        return res.rows;
+      },
+      async queryOne(sql, params = []) {
+        const res = await runner.query(toPgPlaceholders(sql), params);
+        return res.rows[0] || null;
+      },
+      async execute(sql, params = []) {
+        const res = await runner.query(toPgPlaceholders(sql), params);
+        return { changes: Number(res.rowCount || 0) };
+      },
+      async execRaw(sql) {
+        await runner.query(sql);
+      },
+    };
+  }
+
+  const root = wrapRunner(pool);
+  return {
+    ...root,
+    location: "PostgreSQL (DATABASE_URL)",
+    async transaction(fn) {
+      const client = await pool.connect();
+      try {
+        await client.query("BEGIN");
+        const result = await fn(wrapRunner(client));
+        await client.query("COMMIT");
+        return result;
+      } catch (err) {
+        await client.query("ROLLBACK");
+        throw err;
+      } finally {
+        client.release();
+      }
+    },
+    async close() {
+      await pool.end();
+    },
+  };
+}
+
+/**
+ * Opens either PostgreSQL (if `databaseUrl` is set) or local SQLite (`dbPath`),
+ * creates all tables automatically, and exposes async user/habit/todo methods.
+ */
+async function createDatabase(options = {}) {
+  const opts =
+    typeof options === "string" ? { dbPath: options } : options || {};
+  const databaseUrl =
+    opts.databaseUrl !== undefined ? opts.databaseUrl : process.env.DATABASE_URL;
+  const dbPath =
+    opts.dbPath || path.join(__dirname, "data", "habits.db");
+
+  const db =
+    databaseUrl && databaseUrl.trim()
+      ? createPostgresAdapter(databaseUrl.trim())
+      : createSqliteAdapter(dbPath);
+
+  await db.execRaw(`
     CREATE TABLE IF NOT EXISTS users (
       id TEXT PRIMARY KEY,
       name TEXT NOT NULL,
@@ -105,7 +216,7 @@ function createDatabase(dbPath = path.join(__dirname, "data", "habits.db")) {
     CREATE TABLE IF NOT EXISTS sessions (
       token_hash TEXT PRIMARY KEY,
       user_id TEXT NOT NULL,
-      expires_at INTEGER NOT NULL,
+      expires_at BIGINT NOT NULL,
       FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
     );
 
@@ -145,59 +256,61 @@ function createDatabase(dbPath = path.join(__dirname, "data", "habits.db")) {
     );
   `);
 
-  // Backward-compatible migration: add user_id column if upgrading an older habits table
-  const habitCols = db.prepare("PRAGMA table_info(habits)").all();
-  const hasUserIdCol = habitCols.some((c) => c.name === "user_id");
-  if (!hasUserIdCol) {
-    db.exec("ALTER TABLE habits ADD COLUMN user_id TEXT;");
+  // Backward-compatible migration for older local SQLite files
+  if (db.type === "sqlite") {
+    const habitCols = await db.queryAll("PRAGMA table_info(habits)");
+    if (!habitCols.some((c) => c.name === "user_id")) {
+      await db.execRaw("ALTER TABLE habits ADD COLUMN user_id TEXT;");
+    }
   }
 
   // --- User & Session Methods ---
 
-  function createSession(userId) {
+  async function createSession(userId, runner = db) {
     const token = crypto.randomBytes(32).toString("hex");
     const tokenHash = hashSessionToken(token);
     const expiresAt = Date.now() + SESSION_TTL_MS;
 
-    // Clean up expired sessions occasionally
-    db.prepare("DELETE FROM sessions WHERE expires_at <= ?").run(Date.now());
-    db.prepare(
-      "INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (?, ?, ?)"
-    ).run(tokenHash, userId, expiresAt);
+    await runner.execute("DELETE FROM sessions WHERE expires_at <= ?", [
+      Date.now(),
+    ]);
+    await runner.execute(
+      "INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (?, ?, ?)",
+      [tokenHash, userId, expiresAt]
+    );
 
     return { token, expiresAt };
   }
 
-  function getUserBySessionToken(token) {
+  async function getUserBySessionToken(token) {
     if (typeof token !== "string" || !token.trim()) return null;
     const tokenHash = hashSessionToken(token.trim());
-    const row = db
-      .prepare(
-        `SELECT u.id, u.name, u.phone, u.created_at, s.expires_at
-         FROM sessions s
-         JOIN users u ON u.id = s.user_id
-         WHERE s.token_hash = ?`
-      )
-      .get(tokenHash);
+    const row = await db.queryOne(
+      `SELECT u.id, u.name, u.phone, u.created_at, s.expires_at
+       FROM sessions s
+       JOIN users u ON u.id = s.user_id
+       WHERE s.token_hash = ?`,
+      [tokenHash]
+    );
 
     if (!row) return null;
     if (Number(row.expires_at) <= Date.now()) {
-      db.prepare("DELETE FROM sessions WHERE token_hash = ?").run(tokenHash);
+      await db.execute("DELETE FROM sessions WHERE token_hash = ?", [tokenHash]);
       return null;
     }
 
     return formatPublicUser(row);
   }
 
-  function deleteSession(token) {
+  async function deleteSession(token) {
     if (typeof token !== "string" || !token.trim()) return;
     const tokenHash = hashSessionToken(token.trim());
-    db.prepare("DELETE FROM sessions WHERE token_hash = ?").run(tokenHash);
+    await db.execute("DELETE FROM sessions WHERE token_hash = ?", [tokenHash]);
   }
 
-  function signupUser({ name, phone, pin, todayKey = getLocalDateKey() }) {
+  async function signupUser({ name, phone, pin, todayKey = getLocalDateKey() }) {
     const cleanName = typeof name === "string" ? name.trim() : "";
-    if (!cleanName || cleanName.length < 1) {
+    if (!cleanName) {
       return { error: "Please enter your name.", statusCode: 400 };
     }
     if (cleanName.length > 50) {
@@ -220,64 +333,60 @@ function createDatabase(dbPath = path.join(__dirname, "data", "habits.db")) {
       };
     }
 
-    const existing = db
-      .prepare("SELECT id FROM users WHERE phone = ?")
-      .get(cleanPhone);
+    const existing = await db.queryOne("SELECT id FROM users WHERE phone = ?", [
+      cleanPhone,
+    ]);
     if (existing) {
       return {
-        error: "This phone number already has an account. Please sign in instead.",
+        error: "This phone number already has an account. Please tap Sign In instead.",
         statusCode: 409,
       };
     }
 
-    const userCountRow = db.prepare("SELECT COUNT(*) AS cnt FROM users").get();
+    const userCountRow = await db.queryOne("SELECT COUNT(*) AS cnt FROM users");
     const isFirstUser = Number(userCountRow.cnt) === 0;
 
     const userId = crypto.randomUUID();
     const { salt, hash } = hashPin(cleanPin);
     const createdAt = isValidDateKey(todayKey) ? todayKey : getLocalDateKey();
 
-    db.exec("BEGIN");
-    try {
-      db.prepare(
-        "INSERT INTO users (id, name, phone, pin_salt, pin_hash, created_at) VALUES (?, ?, ?, ?, ?, ?)"
-      ).run(userId, cleanName, cleanPhone, salt, hash, createdAt);
+    await db.transaction(async (tx) => {
+      await tx.execute(
+        "INSERT INTO users (id, name, phone, pin_salt, pin_hash, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+        [userId, cleanName, cleanPhone, salt, hash, createdAt]
+      );
 
-      // If this is the very first account on an upgraded DB with unowned habits, claim them
-      const legacyRow = db
-        .prepare("SELECT COUNT(*) AS cnt FROM habits WHERE user_id IS NULL")
-        .get();
+      const legacyRow = await tx.queryOne(
+        "SELECT COUNT(*) AS cnt FROM habits WHERE user_id IS NULL"
+      );
       if (isFirstUser && Number(legacyRow.cnt) > 0) {
-        db.prepare("UPDATE habits SET user_id = ? WHERE user_id IS NULL").run(
-          userId
+        await tx.execute(
+          "UPDATE habits SET user_id = ? WHERE user_id IS NULL",
+          [userId]
         );
       } else {
-        // Brand-new profile gets its own fresh starter habits
-        const insertHabit = db.prepare(
-          "INSERT INTO habits (id, user_id, name, fallback, created_at, position) VALUES (?, ?, ?, ?, ?, ?)"
-        );
-        DEFAULT_HABITS.forEach((item, idx) => {
-          insertHabit.run(
-            crypto.randomUUID(),
-            userId,
-            item.name,
-            item.fallback,
-            createdAt,
-            idx
+        for (let idx = 0; idx < DEFAULT_HABITS.length; idx += 1) {
+          const item = DEFAULT_HABITS[idx];
+          await tx.execute(
+            "INSERT INTO habits (id, user_id, name, fallback, created_at, position) VALUES (?, ?, ?, ?, ?, ?)",
+            [
+              crypto.randomUUID(),
+              userId,
+              item.name,
+              item.fallback,
+              createdAt,
+              idx,
+            ]
           );
-        });
+        }
       }
+    });
 
-      db.exec("COMMIT");
-    } catch (err) {
-      db.exec("ROLLBACK");
-      throw err;
-    }
-
-    const userRow = db
-      .prepare("SELECT id, name, phone, created_at FROM users WHERE id = ?")
-      .get(userId);
-    const session = createSession(userId);
+    const userRow = await db.queryOne(
+      "SELECT id, name, phone, created_at FROM users WHERE id = ?",
+      [userId]
+    );
+    const session = await createSession(userId);
 
     return {
       user: formatPublicUser(userRow),
@@ -286,7 +395,7 @@ function createDatabase(dbPath = path.join(__dirname, "data", "habits.db")) {
     };
   }
 
-  function loginUser({ phone, pin }) {
+  async function loginUser({ phone, pin }) {
     const cleanPhone = normalizePhone(phone);
     const cleanPin = typeof pin === "string" ? pin.trim() : "";
 
@@ -297,20 +406,27 @@ function createDatabase(dbPath = path.join(__dirname, "data", "habits.db")) {
       };
     }
 
-    const userRow = db
-      .prepare(
-        "SELECT id, name, phone, pin_salt, pin_hash, created_at FROM users WHERE phone = ?"
-      )
-      .get(cleanPhone);
+    const userRow = await db.queryOne(
+      "SELECT id, name, phone, pin_salt, pin_hash, created_at FROM users WHERE phone = ?",
+      [cleanPhone]
+    );
 
-    if (!userRow || !verifyPin(cleanPin, userRow.pin_salt, userRow.pin_hash)) {
+    if (!userRow) {
       return {
-        error: "Wrong phone number or 4-digit PIN.",
+        error:
+          "No account found for this phone number — tap New Account above to create one.",
+        statusCode: 404,
+      };
+    }
+
+    if (!verifyPin(cleanPin, userRow.pin_salt, userRow.pin_hash)) {
+      return {
+        error: "Wrong 4-digit PIN. Please try again.",
         statusCode: 401,
       };
     }
 
-    const session = createSession(userRow.id);
+    const session = await createSession(userRow.id);
     return {
       user: formatPublicUser(userRow),
       sessionToken: session.token,
@@ -318,35 +434,32 @@ function createDatabase(dbPath = path.join(__dirname, "data", "habits.db")) {
     };
   }
 
-  // --- User-Scoped Habit Methods (strictly isolated by userId) ---
+  // --- User-Scoped Habit Methods ---
 
-  function getNextPosition(userId) {
-    const row = db
-      .prepare(
-        "SELECT COALESCE(MAX(position), -1) + 1 AS nextPos FROM habits WHERE user_id = ?"
-      )
-      .get(userId);
-    return row ? Number(row.nextPos) : 0;
+  async function getNextPosition(userId) {
+    const row = await db.queryOne(
+      "SELECT COALESCE(MAX(position), -1) + 1 AS next_pos FROM habits WHERE user_id = ?",
+      [userId]
+    );
+    return row ? Number(row.next_pos) : 0;
   }
 
-  function listHabits(userId) {
-    const habitRows = db
-      .prepare(
-        "SELECT id, name, fallback, created_at FROM habits WHERE user_id = ? ORDER BY position ASC, created_at ASC"
-      )
-      .all(userId);
+  async function listHabits(userId) {
+    const habitRows = await db.queryAll(
+      "SELECT id, name, fallback, created_at FROM habits WHERE user_id = ? ORDER BY position ASC, created_at ASC",
+      [userId]
+    );
 
     if (habitRows.length === 0) return [];
 
-    const logRows = db
-      .prepare(
-        `SELECT l.habit_id, l.log_date, l.status
-         FROM habit_logs l
-         JOIN habits h ON h.id = l.habit_id
-         WHERE h.user_id = ?
-         ORDER BY l.log_date ASC`
-      )
-      .all(userId);
+    const logRows = await db.queryAll(
+      `SELECT l.habit_id, l.log_date, l.status
+       FROM habit_logs l
+       JOIN habits h ON h.id = l.habit_id
+       WHERE h.user_id = ?
+       ORDER BY l.log_date ASC`,
+      [userId]
+    );
 
     const logsByHabit = new Map();
     for (const log of logRows) {
@@ -365,19 +478,17 @@ function createDatabase(dbPath = path.join(__dirname, "data", "habits.db")) {
     }));
   }
 
-  function getHabitById(userId, id) {
-    const row = db
-      .prepare(
-        "SELECT id, name, fallback, created_at FROM habits WHERE id = ? AND user_id = ?"
-      )
-      .get(id, userId);
+  async function getHabitById(userId, id) {
+    const row = await db.queryOne(
+      "SELECT id, name, fallback, created_at FROM habits WHERE id = ? AND user_id = ?",
+      [id, userId]
+    );
     if (!row) return null;
 
-    const logRows = db
-      .prepare(
-        "SELECT log_date, status FROM habit_logs WHERE habit_id = ? ORDER BY log_date ASC"
-      )
-      .all(id);
+    const logRows = await db.queryAll(
+      "SELECT log_date, status FROM habit_logs WHERE habit_id = ? ORDER BY log_date ASC",
+      [id]
+    );
 
     const history = {};
     for (const log of logRows) {
@@ -393,15 +504,14 @@ function createDatabase(dbPath = path.join(__dirname, "data", "habits.db")) {
     };
   }
 
-  function findByNameCaseInsensitive(userId, name) {
-    return db
-      .prepare(
-        "SELECT id FROM habits WHERE user_id = ? AND LOWER(TRIM(name)) = LOWER(TRIM(?))"
-      )
-      .get(userId, name);
+  async function findByNameCaseInsensitive(userId, name) {
+    return db.queryOne(
+      "SELECT id FROM habits WHERE user_id = ? AND LOWER(TRIM(name)) = LOWER(TRIM(?))",
+      [userId, name]
+    );
   }
 
-  function createHabit(
+  async function createHabit(
     userId,
     { id, name, fallback = "", createdAt = getLocalDateKey() }
   ) {
@@ -410,38 +520,48 @@ function createDatabase(dbPath = path.join(__dirname, "data", "habits.db")) {
       return { error: "Habit name is required.", statusCode: 400 };
     }
     if (cleanName.length > 80) {
-      return { error: "Habit name must be 80 characters or fewer.", statusCode: 400 };
+      return {
+        error: "Habit name must be 80 characters or fewer.",
+        statusCode: 400,
+      };
     }
-    if (findByNameCaseInsensitive(userId, cleanName)) {
-      return { error: `"${cleanName}" is already on your list.`, statusCode: 409 };
+    if (await findByNameCaseInsensitive(userId, cleanName)) {
+      return {
+        error: `"${cleanName}" is already on your list.`,
+        statusCode: 409,
+      };
     }
 
     const cleanFallback =
       typeof fallback === "string" ? fallback.trim().slice(0, 60) : "";
-    const habitId = typeof id === "string" && id.trim() ? id.trim() : crypto.randomUUID();
-    const safeCreatedAt = isValidDateKey(createdAt) ? createdAt : getLocalDateKey();
+    const habitId =
+      typeof id === "string" && id.trim() ? id.trim() : crypto.randomUUID();
+    const safeCreatedAt = isValidDateKey(createdAt)
+      ? createdAt
+      : getLocalDateKey();
+    const nextPos = await getNextPosition(userId);
 
-    db.prepare(
-      "INSERT INTO habits (id, user_id, name, fallback, created_at, position) VALUES (?, ?, ?, ?, ?, ?)"
-    ).run(habitId, userId, cleanName, cleanFallback, safeCreatedAt, getNextPosition(userId));
+    await db.execute(
+      "INSERT INTO habits (id, user_id, name, fallback, created_at, position) VALUES (?, ?, ?, ?, ?, ?)",
+      [habitId, userId, cleanName, cleanFallback, safeCreatedAt, nextPos]
+    );
 
-    return { habit: getHabitById(userId, habitId), statusCode: 201 };
+    return { habit: await getHabitById(userId, habitId), statusCode: 201 };
   }
 
-  function updateHabitFallback(userId, id, fallback) {
-    const existing = getHabitById(userId, id);
+  async function updateHabitFallback(userId, id, fallback) {
+    const existing = await getHabitById(userId, id);
     if (!existing) {
       return { error: "Habit not found.", statusCode: 404 };
     }
     const cleanFallback =
       typeof fallback === "string" ? fallback.trim().slice(0, 60) : "";
 
-    db.prepare("UPDATE habits SET fallback = ? WHERE id = ? AND user_id = ?").run(
-      cleanFallback,
-      id,
-      userId
+    await db.execute(
+      "UPDATE habits SET fallback = ? WHERE id = ? AND user_id = ?",
+      [cleanFallback, id, userId]
     );
-    return { habit: getHabitById(userId, id), statusCode: 200 };
+    return { habit: await getHabitById(userId, id), statusCode: 200 };
   }
 
   function getConsecutiveMinisBefore(history, dateKey) {
@@ -454,12 +574,15 @@ function createDatabase(dbPath = path.join(__dirname, "data", "habits.db")) {
     return count;
   }
 
-  function setHabitLog(userId, habitId, logDate, targetStatus) {
+  async function setHabitLog(userId, habitId, logDate, targetStatus) {
     if (!isValidDateKey(logDate)) {
-      return { error: "Invalid date format (expected YYYY-MM-DD).", statusCode: 400 };
+      return {
+        error: "Invalid date format (expected YYYY-MM-DD).",
+        statusCode: 400,
+      };
     }
 
-    const habit = getHabitById(userId, habitId);
+    const habit = await getHabitById(userId, habitId);
     if (!habit) {
       return { error: "Habit not found.", statusCode: 404 };
     }
@@ -478,32 +601,54 @@ function createDatabase(dbPath = path.join(__dirname, "data", "habits.db")) {
       }
     }
 
-    if (targetStatus === null || targetStatus === "" || currentStatus === targetStatus) {
-      db.prepare(
-        "DELETE FROM habit_logs WHERE habit_id = ? AND log_date = ?"
-      ).run(habitId, logDate);
+    if (
+      targetStatus === null ||
+      targetStatus === "" ||
+      currentStatus === targetStatus
+    ) {
+      await db.execute(
+        "DELETE FROM habit_logs WHERE habit_id = ? AND log_date = ?",
+        [habitId, logDate]
+      );
     } else if (targetStatus === "full" || targetStatus === "mini") {
-      db.prepare(
-        "INSERT OR REPLACE INTO habit_logs (habit_id, log_date, status) VALUES (?, ?, ?)"
-      ).run(habitId, logDate, targetStatus);
+      await db.execute(
+        `INSERT INTO habit_logs (habit_id, log_date, status)
+         VALUES (?, ?, ?)
+         ON CONFLICT (habit_id, log_date) DO UPDATE SET status = EXCLUDED.status`,
+        [habitId, logDate, targetStatus]
+      );
     } else {
-      return { error: "Status must be 'full', 'mini', or null.", statusCode: 400 };
+      return {
+        error: "Status must be 'full', 'mini', or null.",
+        statusCode: 400,
+      };
     }
 
-    return { habit: getHabitById(userId, habitId), blocked: false, statusCode: 200 };
+    return {
+      habit: await getHabitById(userId, habitId),
+      blocked: false,
+      statusCode: 200,
+    };
   }
 
-  function deleteHabit(userId, id) {
-    const existing = getHabitById(userId, id);
+  async function deleteHabit(userId, id) {
+    const existing = await getHabitById(userId, id);
     if (!existing) {
       return { error: "Habit not found.", statusCode: 404 };
     }
-    db.prepare("DELETE FROM habits WHERE id = ? AND user_id = ?").run(id, userId);
+    await db.execute("DELETE FROM habits WHERE id = ? AND user_id = ?", [
+      id,
+      userId,
+    ]);
     return { deleted: existing, statusCode: 200 };
   }
 
-  function restoreHabit(userId, habitPayload) {
-    if (!habitPayload || typeof habitPayload.name !== "string" || !habitPayload.name.trim()) {
+  async function restoreHabit(userId, habitPayload) {
+    if (
+      !habitPayload ||
+      typeof habitPayload.name !== "string" ||
+      !habitPayload.name.trim()
+    ) {
       return { error: "Invalid habit payload.", statusCode: 400 };
     }
 
@@ -520,38 +665,46 @@ function createDatabase(dbPath = path.join(__dirname, "data", "habits.db")) {
       ? habitPayload.createdAt
       : getLocalDateKey();
 
-    // Prevent overwriting another user's habit ID
-    const ownerRow = db
-      .prepare("SELECT user_id FROM habits WHERE id = ?")
-      .get(habitId);
-    const safeId = ownerRow && ownerRow.user_id !== userId ? crypto.randomUUID() : habitId;
+    const ownerRow = await db.queryOne(
+      "SELECT user_id FROM habits WHERE id = ?",
+      [habitId]
+    );
+    const safeId =
+      ownerRow && ownerRow.user_id !== userId ? crypto.randomUUID() : habitId;
+    const nextPos = await getNextPosition(userId);
 
-    db.exec("BEGIN");
-    try {
-      db.prepare(
-        "INSERT OR REPLACE INTO habits (id, user_id, name, fallback, created_at, position) VALUES (?, ?, ?, ?, ?, ?)"
-      ).run(safeId, userId, cleanName, cleanFallback, createdAt, getNextPosition(userId));
+    await db.transaction(async (tx) => {
+      await tx.execute(
+        `INSERT INTO habits (id, user_id, name, fallback, created_at, position)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT (id) DO UPDATE SET
+           name = EXCLUDED.name,
+           fallback = EXCLUDED.fallback,
+           position = EXCLUDED.position`,
+        [safeId, userId, cleanName, cleanFallback, createdAt, nextPos]
+      );
 
       if (habitPayload.history && typeof habitPayload.history === "object") {
-        const insertLog = db.prepare(
-          "INSERT OR REPLACE INTO habit_logs (habit_id, log_date, status) VALUES (?, ?, ?)"
-        );
         for (const [dateKey, status] of Object.entries(habitPayload.history)) {
-          if (isValidDateKey(dateKey) && (status === "full" || status === "mini")) {
-            insertLog.run(safeId, dateKey, status);
+          if (
+            isValidDateKey(dateKey) &&
+            (status === "full" || status === "mini")
+          ) {
+            await tx.execute(
+              `INSERT INTO habit_logs (habit_id, log_date, status)
+               VALUES (?, ?, ?)
+               ON CONFLICT (habit_id, log_date) DO UPDATE SET status = EXCLUDED.status`,
+              [safeId, dateKey, status]
+            );
           }
         }
       }
+    });
 
-      db.exec("COMMIT");
-      return { habit: getHabitById(userId, safeId), statusCode: 201 };
-    } catch (err) {
-      db.exec("ROLLBACK");
-      throw err;
-    }
+    return { habit: await getHabitById(userId, safeId), statusCode: 201 };
   }
 
-  // --- User-Scoped To-Do Methods (strictly isolated by userId) ---
+  // --- User-Scoped To-Do Methods ---
 
   function formatTodoRow(row) {
     if (!row) return null;
@@ -565,37 +718,34 @@ function createDatabase(dbPath = path.join(__dirname, "data", "habits.db")) {
     };
   }
 
-  function getNextTodoPosition(userId) {
-    const row = db
-      .prepare(
-        "SELECT COALESCE(MAX(position), -1) + 1 AS nextPos FROM todos WHERE user_id = ?"
-      )
-      .get(userId);
-    return row ? Number(row.nextPos) : 0;
+  async function getNextTodoPosition(userId) {
+    const row = await db.queryOne(
+      "SELECT COALESCE(MAX(position), -1) + 1 AS next_pos FROM todos WHERE user_id = ?",
+      [userId]
+    );
+    return row ? Number(row.next_pos) : 0;
   }
 
-  function listTodos(userId) {
-    const rows = db
-      .prepare(
-        `SELECT id, title, done, priority, due_date, created_at
-         FROM todos
-         WHERE user_id = ?
-         ORDER BY done ASC, priority DESC, position DESC, created_at DESC`
-      )
-      .all(userId);
+  async function listTodos(userId) {
+    const rows = await db.queryAll(
+      `SELECT id, title, done, priority, due_date, created_at
+       FROM todos
+       WHERE user_id = ?
+       ORDER BY done ASC, priority DESC, position DESC, created_at DESC`,
+      [userId]
+    );
     return rows.map(formatTodoRow);
   }
 
-  function getTodoById(userId, id) {
-    const row = db
-      .prepare(
-        "SELECT id, title, done, priority, due_date, created_at FROM todos WHERE id = ? AND user_id = ?"
-      )
-      .get(id, userId);
+  async function getTodoById(userId, id) {
+    const row = await db.queryOne(
+      "SELECT id, title, done, priority, due_date, created_at FROM todos WHERE id = ? AND user_id = ?",
+      [id, userId]
+    );
     return formatTodoRow(row);
   }
 
-  function createTodo(
+  async function createTodo(
     userId,
     { id, title, priority = false, dueDate = "", createdAt = getLocalDateKey() }
   ) {
@@ -604,30 +754,38 @@ function createDatabase(dbPath = path.join(__dirname, "data", "habits.db")) {
       return { error: "To-do text is required.", statusCode: 400 };
     }
     if (cleanTitle.length > 120) {
-      return { error: "To-do must be 120 characters or fewer.", statusCode: 400 };
+      return {
+        error: "To-do must be 120 characters or fewer.",
+        statusCode: 400,
+      };
     }
 
     const safeDueDate = isValidDateKey(dueDate) ? dueDate : "";
-    const safeCreatedAt = isValidDateKey(createdAt) ? createdAt : getLocalDateKey();
-    const todoId = typeof id === "string" && id.trim() ? id.trim() : crypto.randomUUID();
+    const safeCreatedAt = isValidDateKey(createdAt)
+      ? createdAt
+      : getLocalDateKey();
+    const todoId =
+      typeof id === "string" && id.trim() ? id.trim() : crypto.randomUUID();
+    const nextPos = await getNextTodoPosition(userId);
 
-    db.prepare(
-      "INSERT INTO todos (id, user_id, title, done, priority, due_date, created_at, position) VALUES (?, ?, ?, 0, ?, ?, ?, ?)"
-    ).run(
-      todoId,
-      userId,
-      cleanTitle,
-      priority ? 1 : 0,
-      safeDueDate,
-      safeCreatedAt,
-      getNextTodoPosition(userId)
+    await db.execute(
+      "INSERT INTO todos (id, user_id, title, done, priority, due_date, created_at, position) VALUES (?, ?, ?, 0, ?, ?, ?, ?)",
+      [
+        todoId,
+        userId,
+        cleanTitle,
+        priority ? 1 : 0,
+        safeDueDate,
+        safeCreatedAt,
+        nextPos,
+      ]
     );
 
-    return { todo: getTodoById(userId, todoId), statusCode: 201 };
+    return { todo: await getTodoById(userId, todoId), statusCode: 201 };
   }
 
-  function updateTodo(userId, id, updates = {}) {
-    const existing = getTodoById(userId, id);
+  async function updateTodo(userId, id, updates = {}) {
+    const existing = await getTodoById(userId, id);
     if (!existing) {
       return { error: "To-do not found.", statusCode: 404 };
     }
@@ -639,7 +797,9 @@ function createDatabase(dbPath = path.join(__dirname, "data", "habits.db")) {
     const nextDone =
       typeof updates.done === "boolean" ? updates.done : existing.done;
     const nextPriority =
-      typeof updates.priority === "boolean" ? updates.priority : existing.priority;
+      typeof updates.priority === "boolean"
+        ? updates.priority
+        : existing.priority;
     const nextDueDate =
       updates.dueDate === ""
         ? ""
@@ -647,38 +807,47 @@ function createDatabase(dbPath = path.join(__dirname, "data", "habits.db")) {
         ? updates.dueDate
         : existing.dueDate;
 
-    db.prepare(
-      "UPDATE todos SET title = ?, done = ?, priority = ?, due_date = ? WHERE id = ? AND user_id = ?"
-    ).run(
-      nextTitle,
-      nextDone ? 1 : 0,
-      nextPriority ? 1 : 0,
-      nextDueDate,
-      id,
-      userId
+    await db.execute(
+      "UPDATE todos SET title = ?, done = ?, priority = ?, due_date = ? WHERE id = ? AND user_id = ?",
+      [
+        nextTitle,
+        nextDone ? 1 : 0,
+        nextPriority ? 1 : 0,
+        nextDueDate,
+        id,
+        userId,
+      ]
     );
 
-    return { todo: getTodoById(userId, id), statusCode: 200 };
+    return { todo: await getTodoById(userId, id), statusCode: 200 };
   }
 
-  function deleteTodo(userId, id) {
-    const existing = getTodoById(userId, id);
+  async function deleteTodo(userId, id) {
+    const existing = await getTodoById(userId, id);
     if (!existing) {
       return { error: "To-do not found.", statusCode: 404 };
     }
-    db.prepare("DELETE FROM todos WHERE id = ? AND user_id = ?").run(id, userId);
+    await db.execute("DELETE FROM todos WHERE id = ? AND user_id = ?", [
+      id,
+      userId,
+    ]);
     return { deleted: existing, statusCode: 200 };
   }
 
-  function clearCompletedTodos(userId) {
-    const result = db
-      .prepare("DELETE FROM todos WHERE user_id = ? AND done = 1")
-      .run(userId);
-    return { cleared: Number(result.changes || 0), statusCode: 200 };
+  async function clearCompletedTodos(userId) {
+    const result = await db.execute(
+      "DELETE FROM todos WHERE user_id = ? AND done = 1",
+      [userId]
+    );
+    return { cleared: result.changes, statusCode: 200 };
   }
 
-  function restoreTodo(userId, todoPayload) {
-    if (!todoPayload || typeof todoPayload.title !== "string" || !todoPayload.title.trim()) {
+  async function restoreTodo(userId, todoPayload) {
+    if (
+      !todoPayload ||
+      typeof todoPayload.title !== "string" ||
+      !todoPayload.title.trim()
+    ) {
       return { error: "Invalid to-do payload.", statusCode: 400 };
     }
 
@@ -686,37 +855,50 @@ function createDatabase(dbPath = path.join(__dirname, "data", "habits.db")) {
       typeof todoPayload.id === "string" && todoPayload.id.trim()
         ? todoPayload.id.trim()
         : crypto.randomUUID();
-    const ownerRow = db
-      .prepare("SELECT user_id FROM todos WHERE id = ?")
-      .get(todoId);
-    const safeId = ownerRow && ownerRow.user_id !== userId ? crypto.randomUUID() : todoId;
-    const safeDueDate = isValidDateKey(todoPayload.dueDate) ? todoPayload.dueDate : "";
+    const ownerRow = await db.queryOne(
+      "SELECT user_id FROM todos WHERE id = ?",
+      [todoId]
+    );
+    const safeId =
+      ownerRow && ownerRow.user_id !== userId ? crypto.randomUUID() : todoId;
+    const safeDueDate = isValidDateKey(todoPayload.dueDate)
+      ? todoPayload.dueDate
+      : "";
     const safeCreatedAt = isValidDateKey(todoPayload.createdAt)
       ? todoPayload.createdAt
       : getLocalDateKey();
+    const nextPos = await getNextTodoPosition(userId);
 
-    db.prepare(
-      "INSERT OR REPLACE INTO todos (id, user_id, title, done, priority, due_date, created_at, position) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
-    ).run(
-      safeId,
-      userId,
-      todoPayload.title.trim().slice(0, 120),
-      todoPayload.done ? 1 : 0,
-      todoPayload.priority ? 1 : 0,
-      safeDueDate,
-      safeCreatedAt,
-      getNextTodoPosition(userId)
+    await db.execute(
+      `INSERT INTO todos (id, user_id, title, done, priority, due_date, created_at, position)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT (id) DO UPDATE SET
+         title = EXCLUDED.title,
+         done = EXCLUDED.done,
+         priority = EXCLUDED.priority,
+         due_date = EXCLUDED.due_date`,
+      [
+        safeId,
+        userId,
+        todoPayload.title.trim().slice(0, 120),
+        todoPayload.done ? 1 : 0,
+        todoPayload.priority ? 1 : 0,
+        safeDueDate,
+        safeCreatedAt,
+        nextPos,
+      ]
     );
 
-    return { todo: getTodoById(userId, safeId), statusCode: 201 };
+    return { todo: await getTodoById(userId, safeId), statusCode: 201 };
   }
 
-  function close() {
-    db.close();
+  async function close() {
+    await db.close();
   }
 
   return {
-    dbPath,
+    storageType: db.type,
+    location: db.location,
     signupUser,
     loginUser,
     getUserBySessionToken,
