@@ -9,7 +9,107 @@
 </head>
 <body>
   <main class="stage">
-    <section class="habit-card" aria-label="Daily habit tracker">
+    <!-- Auth Card (Shown when signed out) -->
+    <section class="habit-card auth-card" id="auth-card" aria-label="Sign in to Daily Habits" hidden>
+      <div class="auth-header">
+        <div class="auth-logo" aria-hidden="true">
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none">
+            <path d="M5.5 12.5 10 17l8.5-9.5" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </div>
+        <h1 class="auth-title">Daily Habits</h1>
+        <p class="auth-subtitle">Sign in with your phone number &amp; 4-digit PIN to see your private habit list.</p>
+      </div>
+
+      <div class="auth-tabs" role="tablist" aria-label="Authentication mode">
+        <button
+          type="button"
+          class="auth-tab is-active"
+          id="tab-login"
+          role="tab"
+          aria-selected="true"
+        >
+          Sign In
+        </button>
+        <button
+          type="button"
+          class="auth-tab"
+          id="tab-signup"
+          role="tab"
+          aria-selected="false"
+        >
+          New Account
+        </button>
+      </div>
+
+      <form class="auth-form" id="auth-form" autocomplete="on">
+        <div class="auth-field" id="auth-name-field" hidden>
+          <label class="auth-label" for="auth-name">Your Name</label>
+          <input
+            id="auth-name"
+            class="habit-input"
+            type="text"
+            maxlength="50"
+            placeholder="e.g., Latika"
+            autocomplete="name"
+          />
+        </div>
+
+        <div class="auth-field">
+          <label class="auth-label" for="auth-phone">Phone Number</label>
+          <input
+            id="auth-phone"
+            class="habit-input"
+            type="tel"
+            inputmode="tel"
+            maxlength="20"
+            placeholder="e.g., 9876543210"
+            autocomplete="tel"
+            required
+          />
+        </div>
+
+        <div class="auth-field">
+          <label class="auth-label" for="auth-pin">4-Digit PIN</label>
+          <input
+            id="auth-pin"
+            class="habit-input pin-input"
+            type="password"
+            inputmode="numeric"
+            pattern="\d{4}"
+            maxlength="4"
+            placeholder="••••"
+            autocomplete="current-password"
+            required
+          />
+        </div>
+
+        <p class="auth-error" id="auth-error" role="alert" hidden></p>
+
+        <button class="auth-submit-btn" id="auth-submit-btn" type="submit">
+          Sign In
+        </button>
+      </form>
+
+      <p class="auth-footnote">
+        Each phone number has its own private profile—nobody else can see your habits.
+      </p>
+    </section>
+
+    <!-- Main Habit Tracker Card (Shown when signed in) -->
+    <section class="habit-card" id="app-card" aria-label="Daily habit tracker" hidden>
+      <!-- Profile Bar -->
+      <div class="profile-bar" id="profile-bar" hidden>
+        <div class="profile-info">
+          <span class="profile-avatar" id="profile-avatar" aria-hidden="true">U</span>
+          <div class="profile-meta">
+            <span class="profile-name" id="profile-name">Profile</span>
+            <span class="profile-phone" id="profile-phone"></span>
+          </div>
+        </div>
+        <button type="button" class="logout-btn" id="logout-btn">Log out</button>
+      </div>
+
       <!-- Card Header: Date, Progress Bar, Evening Countdown & 7-Day Strip -->
       <header class="card-header">
         <div class="header-top">

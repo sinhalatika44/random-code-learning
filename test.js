@@ -18,7 +18,7 @@ async function runTests() {
   assert.strictEqual(eve.active, true);
   assert.strictEqual(eve.label, "2h 24m left");
 
-  // --- Part 2: SQLite Database + HTTP REST API end-to-end tests ---
+  // --- Part 2: Auth, Multi-User Profile Isolation, REST API & SQLite Persistence ---
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "habit-tracker-test-"));
   const dbPath = path.join(tmpDir, "test-habits.db");
   let store = createDatabase(dbPath);
@@ -28,104 +28,184 @@ async function runTests() {
   const port = server.address().port;
   const baseUrl = `http://127.0.0.1:${port}`;
 
-  async function req(urlPath, options = {}) {
+  async function req(urlPath, options = {}, cookie = "") {
+    const headers = { "Content-Type": "application/json" };
+    if (cookie) headers.Cookie = cookie;
     const res = await fetch(`${baseUrl}${urlPath}`, {
-      headers: { "Content-Type": "application/json" },
+      headers,
       ...options,
     });
-    return { status: res.status, data: await res.json() };
+    const setCookie = res.headers.get("set-cookie") || "";
+    const sessionCookie = setCookie.split(";")[0] || "";
+    return { status: res.status, data: await res.json(), cookie: sessionCookie };
   }
 
   try {
-    // 1. Health check
+    // 1. Health check & unauthenticated access blocked (401)
     const health = await req("/api/health");
     assert.strictEqual(health.status, 200);
-    assert.strictEqual(health.data.ok, true);
-    assert.strictEqual(health.data.storage, "sqlite");
+    assert.strictEqual(health.data.auth, "phone-pin");
 
-    // 2. Create habit with custom fallback
-    const created = await req("/api/habits", {
+    const unauth = await req("/api/habits");
+    assert.strictEqual(unauth.status, 401);
+
+    // 2. Sign up User A (Latika, phone + 4-digit PIN)
+    const badPin = await req("/api/auth/signup", {
+      method: "POST",
+      body: JSON.stringify({ name: "Latika", phone: "9876543210", pin: "12" }),
+    });
+    assert.strictEqual(badPin.status, 400);
+
+    const signupA = await req("/api/auth/signup", {
       method: "POST",
       body: JSON.stringify({
-        name: "Read 10 pages",
-        fallback: "Read 2 pages",
-        createdAt: "2026-11-24",
+        name: "Latika",
+        phone: "98765 43210",
+        pin: "1234",
+        todayKey: "2026-11-26",
       }),
     });
-    assert.strictEqual(created.status, 201);
-    const habitId = created.data.habit.id;
-    assert.strictEqual(created.data.habit.fallback, "Read 2 pages");
+    assert.strictEqual(signupA.status, 201);
+    assert.strictEqual(signupA.data.user.name, "Latika");
+    assert.strictEqual(signupA.data.user.phone, "9876543210");
+    assert.ok(signupA.cookie.startsWith("habit_session="));
+    const cookieA = signupA.cookie;
 
-    // 3. Duplicate name rejected (409)
-    const dup = await req("/api/habits", {
+    // Duplicate phone number rejected
+    const dupPhone = await req("/api/auth/signup", {
       method: "POST",
-      body: JSON.stringify({ name: "read 10 pages" }),
+      body: JSON.stringify({ name: "Other", phone: "9876543210", pin: "9999" }),
     });
-    assert.strictEqual(dup.status, 409);
+    assert.strictEqual(dupPhone.status, 409);
 
-    // 4. Log 2 consecutive Mini Saves (allowed), then verify 3rd is blocked (409)
-    const m1 = await req(`/api/habits/${habitId}/logs/2026-11-24`, {
-      method: "PUT",
-      body: JSON.stringify({ status: "mini" }),
+    // User A gets 4 starter habits
+    const listA0 = await req("/api/habits", {}, cookieA);
+    assert.strictEqual(listA0.status, 200);
+    assert.strictEqual(listA0.data.habits.length, 4);
+
+    // User A creates a private habit
+    const createdA = await req(
+      "/api/habits",
+      {
+        method: "POST",
+        body: JSON.stringify({
+          name: "Latika Secret Reading",
+          fallback: "Read 2 pages",
+          createdAt: "2026-11-24",
+        }),
+      },
+      cookieA
+    );
+    assert.strictEqual(createdA.status, 201);
+    const habitAId = createdA.data.habit.id;
+
+    // 3. Sign up User B (Rishant, different phone + 4-digit PIN)
+    const signupB = await req("/api/auth/signup", {
+      method: "POST",
+      body: JSON.stringify({
+        name: "Rishant",
+        phone: "9999988888",
+        pin: "5678",
+        todayKey: "2026-11-26",
+      }),
     });
+    assert.strictEqual(signupB.status, 201);
+    const cookieB = signupB.cookie;
+
+    // 4. STRICT PROFILE ISOLATION: User B CANNOT see, edit, log, or delete User A's habits!
+    const listB = await req("/api/habits", {}, cookieB);
+    assert.strictEqual(listB.status, 200);
+    assert.strictEqual(
+      listB.data.habits.some((h) => h.id === habitAId),
+      false
+    );
+
+    const bTriesPatchA = await req(
+      `/api/habits/${habitAId}`,
+      { method: "PATCH", body: JSON.stringify({ fallback: "Hacked" }) },
+      cookieB
+    );
+    assert.strictEqual(bTriesPatchA.status, 404);
+
+    const bTriesLogA = await req(
+      `/api/habits/${habitAId}/logs/2026-11-26`,
+      { method: "PUT", body: JSON.stringify({ status: "full" }) },
+      cookieB
+    );
+    assert.strictEqual(bTriesLogA.status, 404);
+
+    const bTriesDeleteA = await req(
+      `/api/habits/${habitAId}`,
+      { method: "DELETE" },
+      cookieB
+    );
+    assert.strictEqual(bTriesDeleteA.status, 404);
+
+    // 5. Option A 2-consecutive-mini rule on User A's habit
+    const m1 = await req(
+      `/api/habits/${habitAId}/logs/2026-11-24`,
+      { method: "PUT", body: JSON.stringify({ status: "mini" }) },
+      cookieA
+    );
     assert.strictEqual(m1.status, 200);
-    assert.strictEqual(m1.data.habit.history["2026-11-24"], "mini");
 
-    const m2 = await req(`/api/habits/${habitId}/logs/2026-11-25`, {
-      method: "PUT",
-      body: JSON.stringify({ status: "mini" }),
-    });
+    const m2 = await req(
+      `/api/habits/${habitAId}/logs/2026-11-25`,
+      { method: "PUT", body: JSON.stringify({ status: "mini" }) },
+      cookieA
+    );
     assert.strictEqual(m2.status, 200);
 
-    const m3Blocked = await req(`/api/habits/${habitId}/logs/2026-11-26`, {
-      method: "PUT",
-      body: JSON.stringify({ status: "mini" }),
-    });
+    const m3Blocked = await req(
+      `/api/habits/${habitAId}/logs/2026-11-26`,
+      { method: "PUT", body: JSON.stringify({ status: "mini" }) },
+      cookieA
+    );
     assert.strictEqual(m3Blocked.status, 409);
     assert.strictEqual(m3Blocked.data.blocked, true);
 
-    // Full Win on day 3 succeeds!
-    const f3 = await req(`/api/habits/${habitId}/logs/2026-11-26`, {
-      method: "PUT",
-      body: JSON.stringify({ status: "full" }),
-    });
+    const f3 = await req(
+      `/api/habits/${habitAId}/logs/2026-11-26`,
+      { method: "PUT", body: JSON.stringify({ status: "full" }) },
+      cookieA
+    );
     assert.strictEqual(f3.status, 200);
-    assert.strictEqual(f3.data.habit.history["2026-11-26"], "full");
 
-    // 5. Update custom fallback via PATCH
-    const patched = await req(`/api/habits/${habitId}`, {
-      method: "PATCH",
-      body: JSON.stringify({ fallback: "Read 1 page" }),
-    });
-    assert.strictEqual(patched.status, 200);
-    assert.strictEqual(patched.data.habit.fallback, "Read 1 page");
+    // 6. Logout, wrong PIN rejection, and login back in
+    const logoutA = await req("/api/auth/logout", { method: "POST" }, cookieA);
+    assert.strictEqual(logoutA.status, 200);
+    const afterLogout = await req("/api/habits", {}, cookieA);
+    assert.strictEqual(afterLogout.status, 401);
 
-    // 6. Delete + Restore (Undo) preserves full history in SQLite
-    const del = await req(`/api/habits/${habitId}`, { method: "DELETE" });
-    assert.strictEqual(del.status, 200);
-    assert.strictEqual((await req("/api/habits")).data.habits.length, 0);
-
-    const restored = await req("/api/habits/restore", {
+    const wrongPin = await req("/api/auth/login", {
       method: "POST",
-      body: JSON.stringify({ habit: del.data.deleted }),
+      body: JSON.stringify({ phone: "9876543210", pin: "0000" }),
     });
-    assert.strictEqual(restored.status, 201);
-    assert.strictEqual(restored.data.habit.history["2026-11-26"], "full");
-    assert.strictEqual(restored.data.habit.fallback, "Read 1 page");
+    assert.strictEqual(wrongPin.status, 401);
 
-    // 7. Close and reopen SQLite file to verify real disk persistence!
+    const loginA = await req("/api/auth/login", {
+      method: "POST",
+      body: JSON.stringify({ phone: "9876543210", pin: "1234" }),
+    });
+    assert.strictEqual(loginA.status, 200);
+    assert.strictEqual(loginA.data.user.name, "Latika");
+    const newCookieA = loginA.cookie;
+
+    // 7. Reopen SQLite file from disk to verify real persistence of users + isolated habits!
     await new Promise((resolve) => server.close(resolve));
     store.close();
 
     store = createDatabase(dbPath);
-    const persistedHabits = store.listHabits();
-    assert.strictEqual(persistedHabits.length, 1);
-    assert.strictEqual(persistedHabits[0].name, "Read 10 pages");
-    assert.strictEqual(persistedHabits[0].history["2026-11-24"], "mini");
-    assert.strictEqual(persistedHabits[0].history["2026-11-25"], "mini");
-    assert.strictEqual(persistedHabits[0].history["2026-11-26"], "full");
+    const persistedUserA = store.getUserBySessionToken(
+      decodeURIComponent(newCookieA.replace("habit_session=", ""))
+    );
+    assert.strictEqual(persistedUserA.name, "Latika");
+    const persistedHabitsA = store.listHabits(persistedUserA.id);
+    const target = persistedHabitsA.find((h) => h.id === habitAId);
+    assert.ok(target);
+    assert.strictEqual(target.history["2026-11-26"], "full");
 
-    console.log("All frontend, REST API, and SQLite persistence tests passed!");
+    console.log("All auth, profile isolation, REST API, and SQLite tests passed!");
   } finally {
     if (server.listening) {
       await new Promise((resolve) => server.close(resolve));

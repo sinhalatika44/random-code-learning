@@ -332,13 +332,14 @@
     return;
   }
 
-  // --- Browser State, Local Cache & Backend API Client ---
+  // --- Browser State, Auth & Backend API Client ---
 
   let currentDayKey = getLocalDateKey();
   let selectedDayKey = currentDayKey;
   let useBackend = false;
-  let hasLocalCache = false;
-  let state = loadLocalCache(currentDayKey);
+  let currentUser = null;
+  let authMode = "login"; // "login" | "signup"
+  let state = { lastActiveDate: currentDayKey, habits: [] };
   let lastDeleted = null;
   let editingFallbackId = null;
   let toastTimer = null;
@@ -364,11 +365,10 @@
     };
   }
 
-  function loadLocalCache(todayKey) {
+  function loadLocalFallback(todayKey) {
     try {
       const raw = localStorage.getItem(STORAGE_KEY);
       if (!raw) {
-        hasLocalCache = false;
         return {
           lastActiveDate: todayKey,
           habits: DEFAULT_HABITS.map((item) =>
@@ -376,21 +376,14 @@
           ),
         };
       }
-
-      hasLocalCache = true;
       const parsed = JSON.parse(raw);
       const habits = Array.isArray(parsed.habits)
         ? parsed.habits
             .filter((h) => h && typeof h.name === "string" && h.name.trim())
             .map((h) => normalizeHabitRecord(h, todayKey))
         : [];
-
-      return {
-        lastActiveDate: todayKey,
-        habits,
-      };
+      return { lastActiveDate: todayKey, habits };
     } catch {
-      hasLocalCache = false;
       return {
         lastActiveDate: todayKey,
         habits: DEFAULT_HABITS.map((item) =>
@@ -402,18 +395,21 @@
 
   function saveLocalCache(flash = true) {
     state.lastActiveDate = currentDayKey;
-    try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
-      if (flash) {
-        flashSavedIndicator();
+    if (!useBackend) {
+      try {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+      } catch {
+        // Ignore storage quota or private-mode errors gracefully
       }
-    } catch {
-      // Ignore storage quota or private-mode errors gracefully
+    }
+    if (flash) {
+      flashSavedIndicator();
     }
   }
 
   async function apiRequest(url, options = {}) {
     const response = await fetch(url, {
+      credentials: "same-origin",
       headers: {
         "Content-Type": "application/json",
         ...(options.headers || {}),
@@ -428,6 +424,9 @@
 
     const data = await response.json();
     if (!response.ok) {
+      if (response.status === 401 && url.startsWith("/api/habits")) {
+        showAuthScreen("login", "Session expired. Please sign in again.");
+      }
       const err = new Error(data.error || `HTTP ${response.status}`);
       err.status = response.status;
       err.data = data;
@@ -436,59 +435,93 @@
     return data;
   }
 
-  /**
-   * Connects to our Node.js + SQLite backend on startup.
-   * - If the database is empty and the browser has existing localStorage habits,
-   *   migrates them automatically into SQLite so no history is lost.
-   * - If no backend is running (e.g. static GitHub Pages), keeps working locally.
-   */
-  async function initBackendSync() {
+  function showAuthScreen(mode = "login", errorMsg = "") {
+    currentUser = null;
+    state.habits = [];
+    selectedDayKey = currentDayKey;
+    appCardEl.hidden = true;
+    authCardEl.hidden = false;
+    profileBarEl.hidden = true;
+    setAuthMode(mode);
+    if (errorMsg) {
+      showAuthError(errorMsg);
+    } else {
+      clearAuthError();
+    }
+    document.title = "Sign In · Daily Habits";
+  }
+
+  function showAppScreen() {
+    authCardEl.hidden = true;
+    appCardEl.hidden = false;
+
+    if (useBackend && currentUser) {
+      profileBarEl.hidden = false;
+      profileNameEl.textContent = `Hi, ${currentUser.name}`;
+      profilePhoneEl.textContent = currentUser.maskedPhone || "";
+      profileAvatarEl.textContent = (currentUser.name.trim()[0] || "U").toUpperCase();
+    } else {
+      profileBarEl.hidden = true;
+    }
+
+    updateDefaultSaveLabel();
+    renderAll();
+  }
+
+  async function loadAuthenticatedHabits() {
+    const data = await apiRequest("/api/habits");
+    currentUser = data.user || currentUser;
+    state.habits = (data.habits || []).map((h) =>
+      normalizeHabitRecord(h, currentDayKey)
+    );
+    selectedDayKey = currentDayKey;
+    showAppScreen();
+  }
+
+  async function initApp() {
     if (window.location.protocol === "file:") {
-      updateDefaultSaveLabel();
+      useBackend = false;
+      state = loadLocalFallback(currentDayKey);
+      showAppScreen();
       return;
     }
 
     try {
-      const data = await apiRequest("/api/habits");
+      const { user } = await apiRequest("/api/auth/me");
       useBackend = true;
-
-      if (!data.initialized && data.habits.length === 0) {
-        if (hasLocalCache && state.habits.length > 0) {
-          const imported = await apiRequest("/api/habits/import", {
-            method: "POST",
-            body: JSON.stringify({ habits: state.habits }),
-          });
-          state.habits = imported.habits.map((h) =>
-            normalizeHabitRecord(h, currentDayKey)
-          );
-          if (imported.imported) {
-            showToast("Migrated your habits into the SQLite database!", false);
-          }
-        } else {
-          const seeded = await apiRequest("/api/habits/seed", {
-            method: "POST",
-            body: JSON.stringify({ todayKey: currentDayKey }),
-          });
-          state.habits = seeded.habits.map((h) =>
-            normalizeHabitRecord(h, currentDayKey)
-          );
-        }
+      if (user) {
+        currentUser = user;
+        await loadAuthenticatedHabits();
       } else {
-        state.habits = data.habits.map((h) =>
-          normalizeHabitRecord(h, currentDayKey)
-        );
+        showAuthScreen("login");
       }
-
-      saveLocalCache(false);
-      updateDefaultSaveLabel();
-      renderAll();
     } catch {
+      // Static hosting without backend (e.g. GitHub Pages)
       useBackend = false;
-      updateDefaultSaveLabel();
+      state = loadLocalFallback(currentDayKey);
+      showAppScreen();
     }
   }
 
   // --- DOM Elements ---
+
+  const authCardEl = document.getElementById("auth-card");
+  const appCardEl = document.getElementById("app-card");
+  const tabLoginEl = document.getElementById("tab-login");
+  const tabSignupEl = document.getElementById("tab-signup");
+  const authFormEl = document.getElementById("auth-form");
+  const authNameFieldEl = document.getElementById("auth-name-field");
+  const authNameInputEl = document.getElementById("auth-name");
+  const authPhoneInputEl = document.getElementById("auth-phone");
+  const authPinInputEl = document.getElementById("auth-pin");
+  const authErrorEl = document.getElementById("auth-error");
+  const authSubmitBtnEl = document.getElementById("auth-submit-btn");
+
+  const profileBarEl = document.getElementById("profile-bar");
+  const profileAvatarEl = document.getElementById("profile-avatar");
+  const profileNameEl = document.getElementById("profile-name");
+  const profilePhoneEl = document.getElementById("profile-phone");
+  const logoutBtnEl = document.getElementById("logout-btn");
 
   const faviconEl = document.getElementById("favicon");
   const greetingEl = document.getElementById("greeting-text");
@@ -1261,7 +1294,100 @@
     }
   }
 
+  function setAuthMode(mode) {
+    authMode = mode === "signup" ? "signup" : "login";
+    const isSignup = authMode === "signup";
+    tabLoginEl.classList.toggle("is-active", !isSignup);
+    tabLoginEl.setAttribute("aria-selected", String(!isSignup));
+    tabSignupEl.classList.toggle("is-active", isSignup);
+    tabSignupEl.setAttribute("aria-selected", String(isSignup));
+    authNameFieldEl.hidden = !isSignup;
+    authNameInputEl.required = isSignup;
+    authPinInputEl.setAttribute(
+      "autocomplete",
+      isSignup ? "new-password" : "current-password"
+    );
+    authSubmitBtnEl.textContent = isSignup ? "Create My Profile" : "Sign In";
+    clearAuthError();
+  }
+
+  function showAuthError(message) {
+    authErrorEl.textContent = message;
+    authErrorEl.hidden = false;
+  }
+
+  function clearAuthError() {
+    authErrorEl.textContent = "";
+    authErrorEl.hidden = true;
+  }
+
+  async function handleAuthSubmit(event) {
+    event.preventDefault();
+    clearAuthError();
+
+    const phone = authPhoneInputEl.value.trim();
+    const pin = authPinInputEl.value.trim();
+    const name = authNameInputEl.value.trim();
+
+    if (authMode === "signup" && !name) {
+      showAuthError("Please enter your name.");
+      return;
+    }
+    if (!/^\d{4}$/.test(pin)) {
+      showAuthError("PIN must be exactly 4 numbers (e.g., 1234).");
+      return;
+    }
+
+    authSubmitBtnEl.disabled = true;
+    try {
+      const endpoint =
+        authMode === "signup" ? "/api/auth/signup" : "/api/auth/login";
+      const payload =
+        authMode === "signup"
+          ? { name, phone, pin, todayKey: currentDayKey }
+          : { phone, pin };
+
+      const { user } = await apiRequest(endpoint, {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+
+      currentUser = user;
+      authPinInputEl.value = "";
+      await loadAuthenticatedHabits();
+      showToast(
+        authMode === "signup"
+          ? `Welcome, ${user.name}! Your private profile is ready.`
+          : `Welcome back, ${user.name}!`,
+        false
+      );
+    } catch (err) {
+      showAuthError(err.message || "Could not sign in. Please try again.");
+    } finally {
+      authSubmitBtnEl.disabled = false;
+    }
+  }
+
+  async function handleLogout() {
+    try {
+      await apiRequest("/api/auth/logout", { method: "POST" });
+    } catch {
+      // Clear local UI state even if request fails
+    }
+    authPinInputEl.value = "";
+    showAuthScreen("login");
+    showToast("Logged out safely.", false);
+  }
+
   // --- Event Listeners ---
+
+  tabLoginEl.addEventListener("click", () => setAuthMode("login"));
+  tabSignupEl.addEventListener("click", () => setAuthMode("signup"));
+  authFormEl.addEventListener("submit", handleAuthSubmit);
+  authPinInputEl.addEventListener("input", () => {
+    authPinInputEl.value = authPinInputEl.value.replace(/\D/g, "").slice(0, 4);
+  });
+  logoutBtnEl.addEventListener("click", handleLogout);
 
   addFormEl.addEventListener("submit", async (event) => {
     event.preventDefault();
@@ -1290,14 +1416,17 @@
   });
 
   document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "visible") {
+    if (document.visibilityState === "visible" && !appCardEl.hidden) {
       tickClock();
     }
   });
 
-  setInterval(tickClock, 30 * 1000);
+  setInterval(() => {
+    if (!appCardEl.hidden) {
+      tickClock();
+    }
+  }, 30 * 1000);
 
-  // Initial render (fast local cache) + connect to SQLite backend
-  renderAll();
-  initBackendSync();
+  // Boot app (checks session cookie first; shows Sign In card if signed out)
+  initApp();
 })();

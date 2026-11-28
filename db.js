@@ -4,6 +4,7 @@ const crypto = require("node:crypto");
 const { DatabaseSync } = require("node:sqlite");
 
 const MAX_CONSECUTIVE_MINIS = 2;
+const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
 
 const DEFAULT_HABITS = [
   { name: "Drink 8 glasses of water", fallback: "Drink 4 glasses" },
@@ -29,10 +30,59 @@ function shiftDateKey(dateKey, deltaDays) {
   return getLocalDateKey(shifted);
 }
 
+function normalizePhone(rawPhone) {
+  if (typeof rawPhone !== "string") return "";
+  const trimmed = rawPhone.trim();
+  const hasPlus = trimmed.startsWith("+");
+  const digits = trimmed.replace(/\D/g, "");
+  if (digits.length < 7 || digits.length > 15) return "";
+  return hasPlus ? `+${digits}` : digits;
+}
+
+function maskPhone(phone) {
+  const digits = String(phone || "").replace(/\D/g, "");
+  if (digits.length <= 4) return phone;
+  return `••••${digits.slice(-4)}`;
+}
+
+function isValidPin(rawPin) {
+  return typeof rawPin === "string" && /^\d{4}$/.test(rawPin.trim());
+}
+
+function hashPin(pin, saltHex = crypto.randomBytes(16).toString("hex")) {
+  const derived = crypto.scryptSync(pin, saltHex, 32).toString("hex");
+  return { salt: saltHex, hash: derived };
+}
+
+function verifyPin(pin, saltHex, expectedHashHex) {
+  const { hash } = hashPin(pin, saltHex);
+  const actualBuf = Buffer.from(hash, "hex");
+  const expectedBuf = Buffer.from(expectedHashHex, "hex");
+  if (actualBuf.length !== expectedBuf.length) return false;
+  return crypto.timingSafeEqual(actualBuf, expectedBuf);
+}
+
+function hashSessionToken(token) {
+  return crypto.createHash("sha256").update(token).digest("hex");
+}
+
+function formatPublicUser(row) {
+  if (!row) return null;
+  return {
+    id: row.id,
+    name: row.name,
+    phone: row.phone,
+    maskedPhone: maskPhone(row.phone),
+    createdAt: row.created_at,
+  };
+}
+
 /**
- * Opens (or creates) the SQLite database file and initializes our two tables:
- * 1. `habits`     — stores each habit's name, custom Mini fallback, and order.
- * 2. `habit_logs` — stores one row per (habit, date) with status 'full' or 'mini'.
+ * Opens (or creates) the SQLite database file and initializes tables:
+ * 1. `users`      — user profile (name, phone, hashed 4-digit PIN).
+ * 2. `sessions`   — active sign-in sessions (hashed cookie token).
+ * 3. `habits`     — each habit belongs to one `user_id`.
+ * 4. `habit_logs` — daily 'full' or 'mini' checkoffs per habit.
  */
 function createDatabase(dbPath = path.join(__dirname, "data", "habits.db")) {
   if (dbPath !== ":memory:") {
@@ -43,12 +93,30 @@ function createDatabase(dbPath = path.join(__dirname, "data", "habits.db")) {
   db.exec("PRAGMA foreign_keys = ON;");
 
   db.exec(`
+    CREATE TABLE IF NOT EXISTS users (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      phone TEXT NOT NULL UNIQUE,
+      pin_salt TEXT NOT NULL,
+      pin_hash TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS sessions (
+      token_hash TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      expires_at INTEGER NOT NULL,
+      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    );
+
     CREATE TABLE IF NOT EXISTS habits (
       id TEXT PRIMARY KEY,
+      user_id TEXT,
       name TEXT NOT NULL,
       fallback TEXT NOT NULL DEFAULT '',
       created_at TEXT NOT NULL,
-      position INTEGER NOT NULL DEFAULT 0
+      position INTEGER NOT NULL DEFAULT 0,
+      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
     );
 
     CREATE TABLE IF NOT EXISTS habit_logs (
@@ -65,38 +133,208 @@ function createDatabase(dbPath = path.join(__dirname, "data", "habits.db")) {
     );
   `);
 
-  function isInitialized() {
-    const row = db
-      .prepare("SELECT value FROM app_meta WHERE key = 'initialized'")
-      .get();
-    return Boolean(row);
+  // Backward-compatible migration: add user_id column if upgrading an older habits table
+  const habitCols = db.prepare("PRAGMA table_info(habits)").all();
+  const hasUserIdCol = habitCols.some((c) => c.name === "user_id");
+  if (!hasUserIdCol) {
+    db.exec("ALTER TABLE habits ADD COLUMN user_id TEXT;");
   }
 
-  function markInitialized() {
+  // --- User & Session Methods ---
+
+  function createSession(userId) {
+    const token = crypto.randomBytes(32).toString("hex");
+    const tokenHash = hashSessionToken(token);
+    const expiresAt = Date.now() + SESSION_TTL_MS;
+
+    // Clean up expired sessions occasionally
+    db.prepare("DELETE FROM sessions WHERE expires_at <= ?").run(Date.now());
     db.prepare(
-      "INSERT OR REPLACE INTO app_meta (key, value) VALUES ('initialized', '1')"
-    ).run();
+      "INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (?, ?, ?)"
+    ).run(tokenHash, userId, expiresAt);
+
+    return { token, expiresAt };
   }
 
-  function getNextPosition() {
+  function getUserBySessionToken(token) {
+    if (typeof token !== "string" || !token.trim()) return null;
+    const tokenHash = hashSessionToken(token.trim());
     const row = db
-      .prepare("SELECT COALESCE(MAX(position), -1) + 1 AS nextPos FROM habits")
-      .get();
+      .prepare(
+        `SELECT u.id, u.name, u.phone, u.created_at, s.expires_at
+         FROM sessions s
+         JOIN users u ON u.id = s.user_id
+         WHERE s.token_hash = ?`
+      )
+      .get(tokenHash);
+
+    if (!row) return null;
+    if (Number(row.expires_at) <= Date.now()) {
+      db.prepare("DELETE FROM sessions WHERE token_hash = ?").run(tokenHash);
+      return null;
+    }
+
+    return formatPublicUser(row);
+  }
+
+  function deleteSession(token) {
+    if (typeof token !== "string" || !token.trim()) return;
+    const tokenHash = hashSessionToken(token.trim());
+    db.prepare("DELETE FROM sessions WHERE token_hash = ?").run(tokenHash);
+  }
+
+  function signupUser({ name, phone, pin, todayKey = getLocalDateKey() }) {
+    const cleanName = typeof name === "string" ? name.trim() : "";
+    if (!cleanName || cleanName.length < 1) {
+      return { error: "Please enter your name.", statusCode: 400 };
+    }
+    if (cleanName.length > 50) {
+      return { error: "Name must be 50 characters or fewer.", statusCode: 400 };
+    }
+
+    const cleanPhone = normalizePhone(phone);
+    if (!cleanPhone) {
+      return {
+        error: "Please enter a valid phone number (7 to 15 digits).",
+        statusCode: 400,
+      };
+    }
+
+    const cleanPin = typeof pin === "string" ? pin.trim() : "";
+    if (!isValidPin(cleanPin)) {
+      return {
+        error: "PIN must be exactly 4 numbers (e.g., 1234).",
+        statusCode: 400,
+      };
+    }
+
+    const existing = db
+      .prepare("SELECT id FROM users WHERE phone = ?")
+      .get(cleanPhone);
+    if (existing) {
+      return {
+        error: "This phone number already has an account. Please sign in instead.",
+        statusCode: 409,
+      };
+    }
+
+    const userCountRow = db.prepare("SELECT COUNT(*) AS cnt FROM users").get();
+    const isFirstUser = Number(userCountRow.cnt) === 0;
+
+    const userId = crypto.randomUUID();
+    const { salt, hash } = hashPin(cleanPin);
+    const createdAt = isValidDateKey(todayKey) ? todayKey : getLocalDateKey();
+
+    db.exec("BEGIN");
+    try {
+      db.prepare(
+        "INSERT INTO users (id, name, phone, pin_salt, pin_hash, created_at) VALUES (?, ?, ?, ?, ?, ?)"
+      ).run(userId, cleanName, cleanPhone, salt, hash, createdAt);
+
+      // If this is the very first account on an upgraded DB with unowned habits, claim them
+      const legacyRow = db
+        .prepare("SELECT COUNT(*) AS cnt FROM habits WHERE user_id IS NULL")
+        .get();
+      if (isFirstUser && Number(legacyRow.cnt) > 0) {
+        db.prepare("UPDATE habits SET user_id = ? WHERE user_id IS NULL").run(
+          userId
+        );
+      } else {
+        // Brand-new profile gets its own fresh starter habits
+        const insertHabit = db.prepare(
+          "INSERT INTO habits (id, user_id, name, fallback, created_at, position) VALUES (?, ?, ?, ?, ?, ?)"
+        );
+        DEFAULT_HABITS.forEach((item, idx) => {
+          insertHabit.run(
+            crypto.randomUUID(),
+            userId,
+            item.name,
+            item.fallback,
+            createdAt,
+            idx
+          );
+        });
+      }
+
+      db.exec("COMMIT");
+    } catch (err) {
+      db.exec("ROLLBACK");
+      throw err;
+    }
+
+    const userRow = db
+      .prepare("SELECT id, name, phone, created_at FROM users WHERE id = ?")
+      .get(userId);
+    const session = createSession(userId);
+
+    return {
+      user: formatPublicUser(userRow),
+      sessionToken: session.token,
+      statusCode: 201,
+    };
+  }
+
+  function loginUser({ phone, pin }) {
+    const cleanPhone = normalizePhone(phone);
+    const cleanPin = typeof pin === "string" ? pin.trim() : "";
+
+    if (!cleanPhone || !isValidPin(cleanPin)) {
+      return {
+        error: "Enter your phone number and 4-digit PIN.",
+        statusCode: 400,
+      };
+    }
+
+    const userRow = db
+      .prepare(
+        "SELECT id, name, phone, pin_salt, pin_hash, created_at FROM users WHERE phone = ?"
+      )
+      .get(cleanPhone);
+
+    if (!userRow || !verifyPin(cleanPin, userRow.pin_salt, userRow.pin_hash)) {
+      return {
+        error: "Wrong phone number or 4-digit PIN.",
+        statusCode: 401,
+      };
+    }
+
+    const session = createSession(userRow.id);
+    return {
+      user: formatPublicUser(userRow),
+      sessionToken: session.token,
+      statusCode: 200,
+    };
+  }
+
+  // --- User-Scoped Habit Methods (strictly isolated by userId) ---
+
+  function getNextPosition(userId) {
+    const row = db
+      .prepare(
+        "SELECT COALESCE(MAX(position), -1) + 1 AS nextPos FROM habits WHERE user_id = ?"
+      )
+      .get(userId);
     return row ? Number(row.nextPos) : 0;
   }
 
-  function listHabits() {
+  function listHabits(userId) {
     const habitRows = db
       .prepare(
-        "SELECT id, name, fallback, created_at FROM habits ORDER BY position ASC, created_at ASC"
+        "SELECT id, name, fallback, created_at FROM habits WHERE user_id = ? ORDER BY position ASC, created_at ASC"
       )
-      .all();
+      .all(userId);
+
+    if (habitRows.length === 0) return [];
 
     const logRows = db
       .prepare(
-        "SELECT habit_id, log_date, status FROM habit_logs ORDER BY log_date ASC"
+        `SELECT l.habit_id, l.log_date, l.status
+         FROM habit_logs l
+         JOIN habits h ON h.id = l.habit_id
+         WHERE h.user_id = ?
+         ORDER BY l.log_date ASC`
       )
-      .all();
+      .all(userId);
 
     const logsByHabit = new Map();
     for (const log of logRows) {
@@ -115,10 +353,12 @@ function createDatabase(dbPath = path.join(__dirname, "data", "habits.db")) {
     }));
   }
 
-  function getHabitById(id) {
+  function getHabitById(userId, id) {
     const row = db
-      .prepare("SELECT id, name, fallback, created_at FROM habits WHERE id = ?")
-      .get(id);
+      .prepare(
+        "SELECT id, name, fallback, created_at FROM habits WHERE id = ? AND user_id = ?"
+      )
+      .get(id, userId);
     if (!row) return null;
 
     const logRows = db
@@ -141,13 +381,18 @@ function createDatabase(dbPath = path.join(__dirname, "data", "habits.db")) {
     };
   }
 
-  function findByNameCaseInsensitive(name) {
+  function findByNameCaseInsensitive(userId, name) {
     return db
-      .prepare("SELECT id FROM habits WHERE LOWER(TRIM(name)) = LOWER(TRIM(?))")
-      .get(name);
+      .prepare(
+        "SELECT id FROM habits WHERE user_id = ? AND LOWER(TRIM(name)) = LOWER(TRIM(?))"
+      )
+      .get(userId, name);
   }
 
-  function createHabit({ id, name, fallback = "", createdAt = getLocalDateKey() }) {
+  function createHabit(
+    userId,
+    { id, name, fallback = "", createdAt = getLocalDateKey() }
+  ) {
     const cleanName = typeof name === "string" ? name.trim() : "";
     if (!cleanName) {
       return { error: "Habit name is required.", statusCode: 400 };
@@ -155,7 +400,7 @@ function createDatabase(dbPath = path.join(__dirname, "data", "habits.db")) {
     if (cleanName.length > 80) {
       return { error: "Habit name must be 80 characters or fewer.", statusCode: 400 };
     }
-    if (findByNameCaseInsensitive(cleanName)) {
+    if (findByNameCaseInsensitive(userId, cleanName)) {
       return { error: `"${cleanName}" is already on your list.`, statusCode: 409 };
     }
 
@@ -165,23 +410,26 @@ function createDatabase(dbPath = path.join(__dirname, "data", "habits.db")) {
     const safeCreatedAt = isValidDateKey(createdAt) ? createdAt : getLocalDateKey();
 
     db.prepare(
-      "INSERT INTO habits (id, name, fallback, created_at, position) VALUES (?, ?, ?, ?, ?)"
-    ).run(habitId, cleanName, cleanFallback, safeCreatedAt, getNextPosition());
+      "INSERT INTO habits (id, user_id, name, fallback, created_at, position) VALUES (?, ?, ?, ?, ?, ?)"
+    ).run(habitId, userId, cleanName, cleanFallback, safeCreatedAt, getNextPosition(userId));
 
-    markInitialized();
-    return { habit: getHabitById(habitId), statusCode: 201 };
+    return { habit: getHabitById(userId, habitId), statusCode: 201 };
   }
 
-  function updateHabitFallback(id, fallback) {
-    const existing = getHabitById(id);
+  function updateHabitFallback(userId, id, fallback) {
+    const existing = getHabitById(userId, id);
     if (!existing) {
       return { error: "Habit not found.", statusCode: 404 };
     }
     const cleanFallback =
       typeof fallback === "string" ? fallback.trim().slice(0, 60) : "";
 
-    db.prepare("UPDATE habits SET fallback = ? WHERE id = ?").run(cleanFallback, id);
-    return { habit: getHabitById(id), statusCode: 200 };
+    db.prepare("UPDATE habits SET fallback = ? WHERE id = ? AND user_id = ?").run(
+      cleanFallback,
+      id,
+      userId
+    );
+    return { habit: getHabitById(userId, id), statusCode: 200 };
   }
 
   function getConsecutiveMinisBefore(history, dateKey) {
@@ -194,16 +442,12 @@ function createDatabase(dbPath = path.join(__dirname, "data", "habits.db")) {
     return count;
   }
 
-  /**
-   * Sets or toggles a habit's completion status for a specific YYYY-MM-DD date.
-   * Enforces Option A on the backend: max 2 Mini Saves in a row.
-   */
-  function setHabitLog(habitId, logDate, targetStatus) {
+  function setHabitLog(userId, habitId, logDate, targetStatus) {
     if (!isValidDateKey(logDate)) {
       return { error: "Invalid date format (expected YYYY-MM-DD).", statusCode: 400 };
     }
 
-    const habit = getHabitById(habitId);
+    const habit = getHabitById(userId, habitId);
     if (!habit) {
       return { error: "Habit not found.", statusCode: 404 };
     }
@@ -234,22 +478,19 @@ function createDatabase(dbPath = path.join(__dirname, "data", "habits.db")) {
       return { error: "Status must be 'full', 'mini', or null.", statusCode: 400 };
     }
 
-    return { habit: getHabitById(habitId), blocked: false, statusCode: 200 };
+    return { habit: getHabitById(userId, habitId), blocked: false, statusCode: 200 };
   }
 
-  function deleteHabit(id) {
-    const existing = getHabitById(id);
+  function deleteHabit(userId, id) {
+    const existing = getHabitById(userId, id);
     if (!existing) {
       return { error: "Habit not found.", statusCode: 404 };
     }
-    db.prepare("DELETE FROM habits WHERE id = ?").run(id);
+    db.prepare("DELETE FROM habits WHERE id = ? AND user_id = ?").run(id, userId);
     return { deleted: existing, statusCode: 200 };
   }
 
-  /**
-   * Restores a deleted habit along with all of its historical logs (for Undo).
-   */
-  function restoreHabit(habitPayload) {
+  function restoreHabit(userId, habitPayload) {
     if (!habitPayload || typeof habitPayload.name !== "string" || !habitPayload.name.trim()) {
       return { error: "Invalid habit payload.", statusCode: 400 };
     }
@@ -267,11 +508,17 @@ function createDatabase(dbPath = path.join(__dirname, "data", "habits.db")) {
       ? habitPayload.createdAt
       : getLocalDateKey();
 
+    // Prevent overwriting another user's habit ID
+    const ownerRow = db
+      .prepare("SELECT user_id FROM habits WHERE id = ?")
+      .get(habitId);
+    const safeId = ownerRow && ownerRow.user_id !== userId ? crypto.randomUUID() : habitId;
+
     db.exec("BEGIN");
     try {
       db.prepare(
-        "INSERT OR REPLACE INTO habits (id, name, fallback, created_at, position) VALUES (?, ?, ?, ?, ?)"
-      ).run(habitId, cleanName, cleanFallback, createdAt, getNextPosition());
+        "INSERT OR REPLACE INTO habits (id, user_id, name, fallback, created_at, position) VALUES (?, ?, ?, ?, ?, ?)"
+      ).run(safeId, userId, cleanName, cleanFallback, createdAt, getNextPosition(userId));
 
       if (habitPayload.history && typeof habitPayload.history === "object") {
         const insertLog = db.prepare(
@@ -279,78 +526,17 @@ function createDatabase(dbPath = path.join(__dirname, "data", "habits.db")) {
         );
         for (const [dateKey, status] of Object.entries(habitPayload.history)) {
           if (isValidDateKey(dateKey) && (status === "full" || status === "mini")) {
-            insertLog.run(habitId, dateKey, status);
+            insertLog.run(safeId, dateKey, status);
           }
         }
       }
 
-      markInitialized();
       db.exec("COMMIT");
-      return { habit: getHabitById(habitId), statusCode: 201 };
+      return { habit: getHabitById(userId, safeId), statusCode: 201 };
     } catch (err) {
       db.exec("ROLLBACK");
       throw err;
     }
-  }
-
-  /**
-   * One-time import from browser localStorage into a brand-new SQLite database
-   * so existing habits and streaks migrate seamlessly.
-   */
-  function importFromLocalStorage(habits) {
-    if (isInitialized() || listHabits().length > 0) {
-      return { imported: false, habits: listHabits() };
-    }
-    if (!Array.isArray(habits) || habits.length === 0) {
-      return { imported: false, habits: listHabits() };
-    }
-
-    db.exec("BEGIN");
-    try {
-      const insertHabit = db.prepare(
-        "INSERT OR IGNORE INTO habits (id, name, fallback, created_at, position) VALUES (?, ?, ?, ?, ?)"
-      );
-      const insertLog = db.prepare(
-        "INSERT OR REPLACE INTO habit_logs (habit_id, log_date, status) VALUES (?, ?, ?)"
-      );
-
-      habits.forEach((h, idx) => {
-        if (!h || typeof h.name !== "string" || !h.name.trim()) return;
-        const id =
-          typeof h.id === "string" && h.id.trim() ? h.id.trim() : crypto.randomUUID();
-        const name = h.name.trim().slice(0, 80);
-        const fallback =
-          typeof h.fallback === "string" ? h.fallback.trim().slice(0, 60) : "";
-        const createdAt = isValidDateKey(h.createdAt) ? h.createdAt : getLocalDateKey();
-
-        insertHabit.run(id, name, fallback, createdAt, idx);
-
-        if (h.history && typeof h.history === "object") {
-          for (const [dateKey, status] of Object.entries(h.history)) {
-            if (isValidDateKey(dateKey) && (status === "full" || status === "mini")) {
-              insertLog.run(id, dateKey, status);
-            }
-          }
-        }
-      });
-
-      markInitialized();
-      db.exec("COMMIT");
-      return { imported: true, habits: listHabits() };
-    } catch (err) {
-      db.exec("ROLLBACK");
-      throw err;
-    }
-  }
-
-  function seedDefaultsIfUninitialized(todayKey = getLocalDateKey()) {
-    if (isInitialized() || listHabits().length > 0) {
-      return listHabits();
-    }
-    DEFAULT_HABITS.forEach((item) => {
-      createHabit({ name: item.name, fallback: item.fallback, createdAt: todayKey });
-    });
-    return listHabits();
   }
 
   function close() {
@@ -359,7 +545,10 @@ function createDatabase(dbPath = path.join(__dirname, "data", "habits.db")) {
 
   return {
     dbPath,
-    isInitialized,
+    signupUser,
+    loginUser,
+    getUserBySessionToken,
+    deleteSession,
     listHabits,
     getHabitById,
     createHabit,
@@ -367,8 +556,6 @@ function createDatabase(dbPath = path.join(__dirname, "data", "habits.db")) {
     setHabitLog,
     deleteHabit,
     restoreHabit,
-    importFromLocalStorage,
-    seedDefaultsIfUninitialized,
     close,
   };
 }
@@ -377,4 +564,6 @@ module.exports = {
   createDatabase,
   DEFAULT_HABITS,
   MAX_CONSECUTIVE_MINIS,
+  normalizePhone,
+  isValidPin,
 };

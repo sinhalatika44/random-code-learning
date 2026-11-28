@@ -1,7 +1,12 @@
 const http = require("node:http");
 const fs = require("node:fs");
 const path = require("node:path");
-const { createDatabase } = require("./db");
+const { createDatabase, normalizePhone } = require("./db");
+
+const SESSION_COOKIE_NAME = "habit_session";
+const SESSION_MAX_AGE_SECONDS = 30 * 24 * 60 * 60; // 30 days
+const MAX_LOGIN_ATTEMPTS = 5;
+const LOGIN_WINDOW_MS = 5 * 60 * 1000; // 5 minutes
 
 const STATIC_FILES = {
   "/": { file: "index.html", type: "text/html; charset=utf-8" },
@@ -10,13 +15,50 @@ const STATIC_FILES = {
   "/app.js": { file: "app.js", type: "application/javascript; charset=utf-8" },
 };
 
-function sendJson(res, statusCode, payload) {
+function sendJson(res, statusCode, payload, extraHeaders = {}) {
   const body = JSON.stringify(payload);
   res.writeHead(statusCode, {
     "Content-Type": "application/json; charset=utf-8",
     "Cache-Control": "no-store",
+    ...extraHeaders,
   });
   res.end(body);
+}
+
+function parseCookies(cookieHeader) {
+  const cookies = {};
+  if (typeof cookieHeader !== "string" || !cookieHeader) return cookies;
+  cookieHeader.split(";").forEach((part) => {
+    const idx = part.indexOf("=");
+    if (idx === -1) return;
+    const key = part.slice(0, idx).trim();
+    const val = part.slice(idx + 1).trim();
+    if (key) {
+      try {
+        cookies[key] = decodeURIComponent(val);
+      } catch {
+        cookies[key] = val;
+      }
+    }
+  });
+  return cookies;
+}
+
+function buildSessionCookie(token, req, clear = false) {
+  const isHttps =
+    req.headers["x-forwarded-proto"] === "https" ||
+    Boolean(req.socket && req.socket.encrypted);
+  const parts = [
+    `${SESSION_COOKIE_NAME}=${clear ? "" : encodeURIComponent(token)}`,
+    "Path=/",
+    "HttpOnly",
+    "SameSite=Lax",
+    `Max-Age=${clear ? 0 : SESSION_MAX_AGE_SECONDS}`,
+  ];
+  if (isHttps) {
+    parts.push("Secure");
+  }
+  return parts.join("; ");
 }
 
 function readJsonBody(req) {
@@ -45,104 +87,206 @@ function readJsonBody(req) {
 }
 
 /**
- * Creates the HTTP server that serves both:
+ * Creates the HTTP server that serves:
  * - Static frontend files (index.html, styles.css, app.js)
- * - JSON REST API routes (/api/habits...) backed by SQLite
+ * - Auth routes (/api/auth/signup, /api/auth/login, /api/auth/logout, /api/auth/me)
+ * - Private user-scoped habit API routes (/api/habits...) backed by SQLite
  */
 function createAppServer(store, staticDir = __dirname) {
+  // Simple in-memory rate limit for failed 4-digit PIN guesses per phone number
+  const failedAttempts = new Map();
+
+  function isRateLimited(phoneKey) {
+    if (!phoneKey) return false;
+    const entry = failedAttempts.get(phoneKey);
+    if (!entry) return false;
+    if (Date.now() - entry.firstAt > LOGIN_WINDOW_MS) {
+      failedAttempts.delete(phoneKey);
+      return false;
+    }
+    return entry.count >= MAX_LOGIN_ATTEMPTS;
+  }
+
+  function recordFailedAttempt(phoneKey) {
+    if (!phoneKey) return;
+    const now = Date.now();
+    const entry = failedAttempts.get(phoneKey);
+    if (!entry || now - entry.firstAt > LOGIN_WINDOW_MS) {
+      failedAttempts.set(phoneKey, { count: 1, firstAt: now });
+    } else {
+      entry.count += 1;
+    }
+  }
+
+  function clearFailedAttempts(phoneKey) {
+    if (phoneKey) failedAttempts.delete(phoneKey);
+  }
+
   return http.createServer(async (req, res) => {
     try {
       const url = new URL(req.url, `http://${req.headers.host || "localhost"}`);
       const pathname = url.pathname;
       const method = req.method || "GET";
+      const cookies = parseCookies(req.headers.cookie);
+      const sessionToken = cookies[SESSION_COOKIE_NAME] || "";
 
-      // --- API Routes ---
+      // --- Health Route ---
 
       if (pathname === "/api/health" && method === "GET") {
         return sendJson(res, 200, {
           ok: true,
           storage: "sqlite",
-          initialized: store.isInitialized(),
+          auth: "phone-pin",
         });
       }
 
-      if (pathname === "/api/habits" && method === "GET") {
-        return sendJson(res, 200, {
-          initialized: store.isInitialized(),
-          habits: store.listHabits(),
-        });
+      // --- Auth Routes ---
+
+      if (pathname === "/api/auth/me" && method === "GET") {
+        const user = store.getUserBySessionToken(sessionToken);
+        return sendJson(res, 200, { user });
       }
 
-      if (pathname === "/api/habits" && method === "POST") {
+      if (pathname === "/api/auth/signup" && method === "POST") {
         const body = await readJsonBody(req);
-        const result = store.createHabit({
+        const result = store.signupUser({
           name: body.name,
-          fallback: body.fallback,
-          createdAt: body.createdAt,
+          phone: body.phone,
+          pin: body.pin,
+          todayKey: body.todayKey,
         });
         if (result.error) {
           return sendJson(res, result.statusCode, { error: result.error });
         }
-        return sendJson(res, 201, { habit: result.habit });
+        return sendJson(
+          res,
+          201,
+          { user: result.user },
+          { "Set-Cookie": buildSessionCookie(result.sessionToken, req) }
+        );
       }
 
-      if (pathname === "/api/habits/seed" && method === "POST") {
+      if (pathname === "/api/auth/login" && method === "POST") {
         const body = await readJsonBody(req);
-        const habits = store.seedDefaultsIfUninitialized(body.todayKey);
-        return sendJson(res, 200, { habits });
-      }
+        const phoneKey = normalizePhone(body.phone);
 
-      if (pathname === "/api/habits/import" && method === "POST") {
-        const body = await readJsonBody(req);
-        const result = store.importFromLocalStorage(body.habits);
-        return sendJson(res, 200, result);
-      }
-
-      if (pathname === "/api/habits/restore" && method === "POST") {
-        const body = await readJsonBody(req);
-        const result = store.restoreHabit(body.habit);
-        if (result.error) {
-          return sendJson(res, result.statusCode, { error: result.error });
-        }
-        return sendJson(res, 201, { habit: result.habit });
-      }
-
-      // PUT /api/habits/:id/logs/:date
-      const logMatch = pathname.match(/^\/api\/habits\/([^/]+)\/logs\/(\d{4}-\d{2}-\d{2})$/);
-      if (logMatch && method === "PUT") {
-        const habitId = decodeURIComponent(logMatch[1]);
-        const logDate = logMatch[2];
-        const body = await readJsonBody(req);
-        const result = store.setHabitLog(habitId, logDate, body.status);
-        if (result.error) {
-          return sendJson(res, result.statusCode, {
-            error: result.error,
-            blocked: Boolean(result.blocked),
+        if (isRateLimited(phoneKey)) {
+          return sendJson(res, 429, {
+            error: "Too many wrong PIN attempts. Please wait 5 minutes and try again.",
           });
         }
-        return sendJson(res, 200, { habit: result.habit });
+
+        const result = store.loginUser({
+          phone: body.phone,
+          pin: body.pin,
+        });
+
+        if (result.error) {
+          if (result.statusCode === 401) {
+            recordFailedAttempt(phoneKey);
+          }
+          return sendJson(res, result.statusCode, { error: result.error });
+        }
+
+        clearFailedAttempts(phoneKey);
+        return sendJson(
+          res,
+          200,
+          { user: result.user },
+          { "Set-Cookie": buildSessionCookie(result.sessionToken, req) }
+        );
       }
 
-      // PATCH or DELETE /api/habits/:id
-      const habitMatch = pathname.match(/^\/api\/habits\/([^/]+)$/);
-      if (habitMatch) {
-        const habitId = decodeURIComponent(habitMatch[1]);
+      if (pathname === "/api/auth/logout" && method === "POST") {
+        store.deleteSession(sessionToken);
+        return sendJson(
+          res,
+          200,
+          { ok: true },
+          { "Set-Cookie": buildSessionCookie("", req, true) }
+        );
+      }
 
-        if (method === "PATCH") {
+      // --- Protected User-Scoped Habit Routes ---
+
+      if (pathname.startsWith("/api/habits")) {
+        const currentUser = store.getUserBySessionToken(sessionToken);
+        if (!currentUser) {
+          return sendJson(res, 401, {
+            error: "Please sign in with your phone number and PIN first.",
+          });
+        }
+
+        const userId = currentUser.id;
+
+        if (pathname === "/api/habits" && method === "GET") {
+          return sendJson(res, 200, {
+            user: currentUser,
+            habits: store.listHabits(userId),
+          });
+        }
+
+        if (pathname === "/api/habits" && method === "POST") {
           const body = await readJsonBody(req);
-          const result = store.updateHabitFallback(habitId, body.fallback);
+          const result = store.createHabit(userId, {
+            name: body.name,
+            fallback: body.fallback,
+            createdAt: body.createdAt,
+          });
           if (result.error) {
             return sendJson(res, result.statusCode, { error: result.error });
+          }
+          return sendJson(res, 201, { habit: result.habit });
+        }
+
+        if (pathname === "/api/habits/restore" && method === "POST") {
+          const body = await readJsonBody(req);
+          const result = store.restoreHabit(userId, body.habit);
+          if (result.error) {
+            return sendJson(res, result.statusCode, { error: result.error });
+          }
+          return sendJson(res, 201, { habit: result.habit });
+        }
+
+        // PUT /api/habits/:id/logs/:date
+        const logMatch = pathname.match(
+          /^\/api\/habits\/([^/]+)\/logs\/(\d{4}-\d{2}-\d{2})$/
+        );
+        if (logMatch && method === "PUT") {
+          const habitId = decodeURIComponent(logMatch[1]);
+          const logDate = logMatch[2];
+          const body = await readJsonBody(req);
+          const result = store.setHabitLog(userId, habitId, logDate, body.status);
+          if (result.error) {
+            return sendJson(res, result.statusCode, {
+              error: result.error,
+              blocked: Boolean(result.blocked),
+            });
           }
           return sendJson(res, 200, { habit: result.habit });
         }
 
-        if (method === "DELETE") {
-          const result = store.deleteHabit(habitId);
-          if (result.error) {
-            return sendJson(res, result.statusCode, { error: result.error });
+        // PATCH or DELETE /api/habits/:id
+        const habitMatch = pathname.match(/^\/api\/habits\/([^/]+)$/);
+        if (habitMatch) {
+          const habitId = decodeURIComponent(habitMatch[1]);
+
+          if (method === "PATCH") {
+            const body = await readJsonBody(req);
+            const result = store.updateHabitFallback(userId, habitId, body.fallback);
+            if (result.error) {
+              return sendJson(res, result.statusCode, { error: result.error });
+            }
+            return sendJson(res, 200, { habit: result.habit });
           }
-          return sendJson(res, 200, { deleted: result.deleted });
+
+          if (method === "DELETE") {
+            const result = store.deleteHabit(userId, habitId);
+            if (result.error) {
+              return sendJson(res, result.statusCode, { error: result.error });
+            }
+            return sendJson(res, 200, { deleted: result.deleted });
+          }
         }
       }
 
